@@ -145,7 +145,10 @@ public:
     City city;      // 3D (view 5)
     LTree lt;       // L-tree (view 6)
     bool deleteStarted = false, bombShot = false, bombDone = false;
-    double lastDragMove = 0; bool rightDown = false, midDown = false;
+    double lastDragMove = 0; bool rightDown = false, midDown = false, spaceDown = false;
+    void PanView(float dx, float dy);
+    void DrawCrumb(uint32_t node);
+    std::vector<uint32_t> crumbChain;
     void CityKeys();
     void BombDelete(uint32_t node);
     void DrawCityLabels();
@@ -1132,6 +1135,57 @@ void App::InstallUpdate() {
     }).detach();
 }
 
+void App::PanView(float dx, float dy) {
+    switch (view) {
+    case 1: bub.Pan(dx, dy); break;
+    case 4: sv.PanPx(dx, rcMap); break;
+    case 5: city.PanPx(dx, dy); break;
+    case 6: lt.Pan(dx, dy); break;
+    default: break;
+    }
+    Invalidate();
+}
+
+// Clickable path over the map, like Figma's layer path: "D:\ › Work › Assets › file". Each part jumps there.
+void App::DrawCrumb(uint32_t node) {
+    crumbChain.clear();
+    if (!model || node == NONE) return;
+    for (uint32_t c = node; c != NONE; c = model->n[c].parent) { crumbChain.push_back(c); if (c == 0) break; }
+    if (model->vols.size() <= 1 && !crumbChain.empty() && crumbChain.back() == 0) crumbChain.pop_back();
+    std::reverse(crumbChain.begin(), crumbChain.end());
+    auto* dc = g.dc();
+    float x = rcMap.left + 8 * S, y0 = rcMap.top + 6 * S, y1 = rcMap.top + 30 * S;
+    float maxX = rcMap.right - 12 * S;
+    // when the path is too long, keep the last parts and show "…" in front
+    std::vector<float> widths;
+    float total = 0;
+    for (uint32_t c : crumbChain) {
+        auto nm = model->Name(c);
+        std::wstring_view v = c == 0 ? std::wstring_view(g_pcName) : nm;
+        IDWriteTextLayout* l = tc.Get(g.dw(), fB.Get(), v.data(), (UINT32)v.size(), 600 * S, 24 * S);
+        DWRITE_TEXT_METRICS tm{}; if (l) l->GetMetrics(&tm);
+        float w = std::min(tm.widthIncludingTrailingWhitespace + 14 * S, 260 * S);
+        widths.push_back(w); total += w + 14 * S;
+    }
+    size_t first = 0;
+    while (first + 1 < crumbChain.size() && total > maxX - x - 24 * S) { total -= widths[first] + 14 * S; first++; }
+    D2D1_RECT_F bgr = RC(x - 4 * S, y0 - 2 * S, std::min(maxX, x + total + (first ? 26 * S : 0) + 4 * S), y1 + 2 * S);
+    D2D1_ROUNDED_RECT bg{bgr, 6 * S, 6 * S};
+    dc->FillRoundedRectangle(bg, g.Brush(0x0B0D10, 0.72f));
+    if (first) { Text(L"…", RC(x, y0, x + 18 * S, y1), fB.Get(), C_DIM); x += 22 * S; }
+    for (size_t i = first; i < crumbChain.size(); i++) {
+        uint32_t c = crumbChain[i];
+        std::wstring_view v = c == 0 ? std::wstring_view(g_pcName) : model->Name(c);
+        D2D1_RECT_F r = RC(x, y0, x + widths[i], y1);
+        bool hot = In(r, mx, my), last = i + 1 == crumbChain.size();
+        if (hot) { D2D1_ROUNDED_RECT rr{r, 4 * S, 4 * S}; dc->FillRoundedRectangle(rr, g.Brush(C_ACC, 0.45f)); }
+        Text(v, RC(r.left + 7 * S, r.top, r.right - 4 * S, r.bottom), fB.Get(), last ? 0xFFFFFF : (hot ? 0xFFFFFF : 0xB8C2CE));
+        btns.push_back({r, 1000 + (int)i});
+        x += widths[i];
+        if (!last) { Text(L"›", RC(x, y0, x + 14 * S, y1), fB.Get(), 0x6A7480); x += 14 * S; }
+    }
+}
+
 void App::BombDelete(uint32_t node) {
     if (!model || node == NONE) return;
     std::wstring path = model->Path(node);
@@ -1648,9 +1702,9 @@ void App::DrawMap() {
         }
         // breadcrumb / hint
         D2D1_RECT_F hint = RC(rcMap.left + 10 * S, rcMap.top + 8 * S, rcMap.right - 10 * S, rcMap.top + 28 * S);
-        std::wstring crumb = bub.focus != NONE && bub.focus != 0 ? m.Path(bub.focus) : T(L"Этот компьютер", L"This PC");
-        Text(crumb, hint, fB.Get(), C_TEXT, 0.9f);
-        Text(T(L"колесо: зум · тащить: двигать · двойной клик: внутрь · Backspace: наверх · Esc: всё", L"wheel: zoom · drag: move · double-click: dive in · Backspace: up · Esc: all"), RC(rcMap.left + 10 * S, rcMap.bottom - 24 * S, rcMap.right - 10 * S, rcMap.bottom - 4 * S), fSmall.Get(), C_DIM, 0.8f);
+        (void)hint;
+        DrawCrumb(sel != NONE ? sel : bub.focus);
+        Text(T(L"колесо: зум · тащить, пробел+тащить или средняя кнопка: двигать · двойной клик: внутрь / открыть файл · Esc: всё", L"wheel: zoom · drag, Space+drag or middle button: move · double-click: dive in / open file · Esc: all"), RC(rcMap.left + 10 * S, rcMap.bottom - 24 * S, rcMap.right - 10 * S, rcMap.bottom - 4 * S), fSmall.Get(), C_DIM, 0.8f);
         return;
     }
     if (view == 5) { DrawCityLabels(); return; }
@@ -1678,6 +1732,7 @@ void App::DrawMap() {
                 Text(nm, box, fLab[0].Get(), 0xFFFFFF);
             }
         }
+        DrawCrumb(sel != NONE ? sel : lt.root);
         Text(T(L"ветки: папки (толщина по размеру) · плоды: файлы, цвет по типу · колесо: зум · тащить: двигать · двойной клик: подлететь · Esc: всё", L"branches: folders (thickness = size) · fruit: files, colour = type · wheel: zoom · drag: move · double-click: fly to · Esc: all"),
              RC(rcMap.left + 10 * S, rcMap.bottom - 24 * S, rcMap.right - 10 * S, rcMap.bottom - 4 * S), fSmall.Get(), C_DIM, 0.85f);
         return;
@@ -1796,9 +1851,8 @@ void App::DrawCityLabels() {
         Text(nm, RC(box.left + 4 * S, box.top + 1 * S, box.right - 4 * S, box.top + 16 * S), fLab[0].Get(), dir ? 0xCFE3FF : 0xFFFFFF);
         Text(sz, RC(box.left + 4 * S, box.top + 15 * S, box.right - 4 * S, box.bottom - 1 * S), fLabR[0].Get(), 0xC8D0DA);
     }
-    std::wstring crumb = sel != NONE ? m.Path(sel) : L"";
-    Text(crumb, RC(rcMap.left + 10 * S, rcMap.top + 6 * S, rcMap.right - 10 * S, rcMap.top + 28 * S), fB.Get(), C_TEXT, 0.9f);
-    Text(T(L"тащить: вращать вокруг точки под курсором · правая/средняя кнопка: двигать · колесо: зум в точку · WASD/QE/RF: полёт · двойной клик: подлететь · B: 💣 · Esc: обзор", L"drag: orbit around the point under the cursor · right/middle button: pan · wheel: zoom to the point · WASD/QE/RF: fly · double-click: fly to · B: 💣 · Esc: overview"),
+    DrawCrumb(sel != NONE ? sel : city.root);
+    Text(T(L"тащить: вращать вокруг точки под курсором · пробел+тащить, правая/средняя кнопка: двигать · колесо: зум в точку · WASD/QE/RF: полёт · двойной клик: подлететь · B: 💣 · Esc: обзор", L"drag: orbit around the point under the cursor · Space+drag, right/middle button: pan · wheel: zoom to the point · WASD/QE/RF: fly · double-click: fly to · B: 💣 · Esc: overview"),
          RC(rcMap.left + 10 * S, rcMap.bottom - 24 * S, rcMap.right - 10 * S, rcMap.bottom - 4 * S), fSmall.Get(), C_DIM, 0.85f);
     dc->PopAxisAlignedClip();
 }
@@ -1820,8 +1874,7 @@ void App::DrawSliceLabels() {
         // selection outline
         for (auto& h : sv.hits) if (h.node == sel) { dc->DrawRectangle(RC(h.a + 0.5f, h.b + 0.5f, h.c - 0.5f, h.d - 0.5f), g.Brush(0xFFFFFF), 2 * S); break; }
         for (auto& h : sv.hits) if (h.node == hover && hover != sel) { dc->DrawRectangle(RC(h.a + 0.5f, h.b + 0.5f, h.c - 0.5f, h.d - 0.5f), g.Brush(0xFFF4C0), 1 * S); break; }
-        std::wstring crumb = sv.focus != NONE && sv.focus != 0 ? m.Path(sv.focus) : T(L"Этот компьютер", L"This PC");
-        Text(crumb, RC(rcMap.left + 10 * S, rcMap.top + 6 * S, rcMap.right - 10 * S, rcMap.top + 28 * S), fB.Get(), C_TEXT, 0.9f);
+        DrawCrumb(sel != NONE ? sel : sv.focus);
         Text(T(L"клик: раскрыть папку · клик по верхней полосе: наверх · колесо: зум · тащить: двигать · Esc: всё", L"click: open folder · click the top bar: up · wheel: zoom · drag: move · Esc: all"),
              RC(rcMap.left + 10 * S, rcMap.bottom - 24 * S, rcMap.right - 10 * S, rcMap.bottom - 4 * S), fSmall.Get(), C_DIM, 0.8f);
     } else {
@@ -1865,6 +1918,7 @@ void App::DrawSliceLabels() {
             }
             dc->SetTransform(D2D1::Matrix3x2F::Identity());
         }
+        DrawCrumb(sel != NONE ? sel : sv.focus);
         Text(T(L"клик: внутрь · клик в центр или Backspace: наверх · колесо: вглубь / наружу · Esc: всё", L"click: dive in · click the centre or Backspace: up · wheel: in / out · Esc: all"),
              RC(rcMap.left + 10 * S, rcMap.bottom - 24 * S, rcMap.right - 10 * S, rcMap.bottom - 4 * S), fSmall.Get(), C_DIM, 0.8f);
     }
@@ -2352,7 +2406,10 @@ void App::OnMouseDown(float x, float y, bool dbl) {
     SetCapture(hwnd);
     for (auto& b : btns) {
         if (!In(b.r, x, y)) continue;
-        if (b.id >= B_DRIVE) {
+        if (b.id >= 1000) {
+            size_t i = (size_t)(b.id - 1000);
+            if (i < crumbChain.size() && model) { uint32_t n = crumbChain[i]; sel = n; Reveal(n, true); }
+        } else if (b.id >= B_DRIVE) {
             auto& d = drives[b.id - B_DRIVE];
             std::wstring root = std::wstring(1, d.letter) + L":\\";
             bool scanned = false;
@@ -2471,6 +2528,7 @@ void App::OnMouseDown(float x, float y, bool dbl) {
     }
     if (In(rcMap, x, y) && model) {
         focusArea = 2;
+        if (spaceDown) { drag = 20; Invalidate(); return; }  // Figma: hold Space and drag to move the view
         if (view == 1) {
             drag = 5;  // pan or click
             if (dbl) {
@@ -2573,6 +2631,11 @@ void App::OnMouseMove(float x, float y) {
         if (std::fabs(x - downX) + std::fabs(y - downY) > 3 * S) panMoved = true;
         if (panMoved) { lt.Pan(x - px, y - py); Invalidate(); }
         return;
+    case 20:
+        panMoved = true;
+        PanView(x - px, y - py);
+        SetCursor(LoadCursorW(nullptr, IDC_SIZEALL));
+        return;
     case 13: case 14:
         if (std::fabs(x - downX) + std::fabs(y - downY) > 3 * S) panMoved = true;
         if (panMoved) {
@@ -2602,6 +2665,7 @@ void App::OnMouseMove(float x, float y) {
         float cx = rcList.left;
         for (int c = 0; c < 9; c++) { cx += colW[c] * S; if (std::fabs(x - cx) < 4 * S) cur = IDC_SIZEWE; }
     } else if (In(rcFilter, x, y)) cur = IDC_IBEAM;
+    if (spaceDown && In(rcMap, x, y) && view != 0 && view != 2) cur = IDC_HAND;
     SetCursor(LoadCursorW(nullptr, cur));
 }
 
@@ -2778,6 +2842,12 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_LBUTTONDBLCLK: if (a) a->OnMouseDown((float)GET_X_LPARAM(lp), (float)GET_Y_LPARAM(lp), true); return 0;
     case WM_LBUTTONUP: if (a) a->OnMouseUp((float)GET_X_LPARAM(lp), (float)GET_Y_LPARAM(lp)); return 0;
     case WM_RBUTTONDOWN: case WM_MBUTTONDOWN:
+        if (a && msg == WM_MBUTTONDOWN && In(a->rcMap, (float)GET_X_LPARAM(lp), (float)GET_Y_LPARAM(lp))) {
+            a->downX = (float)GET_X_LPARAM(lp); a->downY = (float)GET_Y_LPARAM(lp); a->panMoved = false;
+            a->mx = a->downX; a->my = a->downY;
+            a->drag = 20; a->midDown = true; SetCapture(h);
+            return 0;
+        }
         if (a && a->view == 5 && In(a->rcMap, (float)GET_X_LPARAM(lp), (float)GET_Y_LPARAM(lp))) {
             a->downX = (float)GET_X_LPARAM(lp); a->downY = (float)GET_Y_LPARAM(lp); a->panMoved = false;
             a->mx = a->downX; a->my = a->downY;
@@ -2805,7 +2875,17 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_SETCURSOR: if (LOWORD(lp) == HTCLIENT) return TRUE; break;
     case WM_MOUSEWHEEL: if (a) { POINT p{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)}; ScreenToClient(h, &p); a->OnWheel((float)p.x, (float)p.y, GET_WHEEL_DELTA_WPARAM(wp)); } return 0;
     case WM_XBUTTONUP: if (a && a->Side()) a->OnKey(VK_BACK); return TRUE;
-    case WM_KEYDOWN: if (a) a->OnKey(wp); return 0;
+    case WM_KEYDOWN:
+        if (a && wp == VK_SPACE && !a->filterFocus) {
+            if (!a->spaceDown) { a->spaceDown = true; POINT pt; GetCursorPos(&pt); ScreenToClient(h, &pt); a->OnMouseMove((float)pt.x, (float)pt.y); }
+            return 0;
+        }
+        if (a) a->OnKey(wp);
+        return 0;
+    case WM_KEYUP:
+        if (a && wp == VK_SPACE) { a->spaceDown = false; if (a->drag == 20 && !a->midDown) { a->drag = 0; ReleaseCapture(); } a->Invalidate(); }
+        return 0;
+    case WM_KILLFOCUS: if (a) a->spaceDown = false; break;
     case WM_CHAR: if (a) a->OnChar((wchar_t)wp); return 0;
     case WM_TIMER: if (a) { if (wp == 2) a->Render(); else a->Invalidate(); } return 0;
     case WM_SCANDONE: if (a) a->OnScanDone(); return 0;
