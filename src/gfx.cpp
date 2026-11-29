@@ -1,5 +1,6 @@
 #include "gfx.h"
 #include <d3dcompiler.h>
+#include <d3d11_1.h>
 #include <wincodec.h>
 #include <cmath>
 
@@ -377,6 +378,14 @@ bool Gfx::BeginFrame(uint32_t bg) {
     float c[4] = {((bg >> 16) & 255) / 255.f, ((bg >> 8) & 255) / 255.f, (bg & 255) / 255.f, 1};
     ctx->ClearRenderTargetView(rtv.Get(), c);
     return true;
+}
+
+void Gfx::ClearRect(D2D1_RECT_F r, uint32_t bg) {
+    ComPtr<ID3D11DeviceContext1> c1;
+    if (FAILED(ctx.As(&c1))) return;
+    float col[4] = {((bg >> 16) & 255) / 255.f, ((bg >> 8) & 255) / 255.f, (bg & 255) / 255.f, 1};
+    D3D11_RECT rc{(LONG)r.left, (LONG)r.top, (LONG)r.right, (LONG)r.bottom};
+    c1->ClearView(rtv.Get(), col, &rc, 1);
 }
 
 void Gfx::Upload(ComPtr<ID3D11Buffer>& buf, ComPtr<ID3D11ShaderResourceView>& srv, UINT& cap, const void* data, size_t bytes, UINT stride) {

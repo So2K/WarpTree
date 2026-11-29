@@ -67,6 +67,7 @@ public:
     bool Init(HWND hwnd);
     void Resize(UINT w, UINT h);
     bool BeginFrame(uint32_t bg);         // clears; false if device lost
+    void ClearRect(D2D1_RECT_F r, uint32_t color);  // fills a rect on the D3D side (under the maps)
     void DrawRects(const RectInst* r, size_t n, D2D1_RECT_F clip, uint32_t hiExt, float dim);
     void DrawCircles(const CircleInst* c, size_t n, D2D1_RECT_F clip, uint32_t hiExt);
     void DrawArcs(const ArcInst* a, size_t n, D2D1_RECT_F clip);

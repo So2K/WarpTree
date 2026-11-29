@@ -49,7 +49,7 @@ void LTree::Frame(const Model& m, D2D1_RECT_F vp, uint32_t hover, uint32_t sel, 
     segs.clear(); fruits.clear(); hits.clear(); labels.clear(); placed.clear();
     if (root == NONE || !m.n[root].alloc) return;
     cx = (vp.left + vp.right) / 2; cy = (vp.top + vp.bottom) / 2;
-    Grow(m, root, 0, 0, 0, 1.35, 0.16, 0, (double)m.n[root].alloc, 1e9, 0, vp, hover, sel);
+    Grow(m, root, 0, 0, 0, 1.35, 0.16, 0, (double)m.n[root].alloc, 1e9, 0, -1.95, 1.95, vp, hover, sel);
     // parents last: a thicker bough's round end then covers the bases of its children, so forks read as one knot
     std::reverse(segs.begin(), segs.end());
     std::sort(labels.begin(), labels.end(), [](const Label& a, const Label& b) { return a.size > b.size; });
@@ -57,7 +57,8 @@ void LTree::Frame(const Model& m, D2D1_RECT_F vp, uint32_t hover, uint32_t sel, 
 }
 
 void LTree::Grow(const Model& m, uint32_t node, double px, double py, double ang, double len, double width, int depth,
-                 double rootAlloc, double s0, double s1, D2D1_RECT_F vp, uint32_t hover, uint32_t sel) {
+                 double rootAlloc, double s0, double s1, double a0, double a1, D2D1_RECT_F vp, uint32_t hover, uint32_t sel) {
+    (void)s1;
     if (segs.size() + fruits.size() > 300000 || depth > 60) return;
     double ex = px + std::sin(ang) * len, ey = py - std::cos(ang) * len;
     // everything below this bough fits in a circle of about 2.6 lengths around its tip
@@ -100,21 +101,41 @@ void LTree::Grow(const Model& m, uint32_t node, double px, double py, double ang
         if (!m.Live(c) || !m.n[c].alloc || !(m.n[c].flags & NF_DIR)) continue;
         kids[cnt++] = {c, (double)m.n[c].alloc};
     }
-    if (cnt > 0) Fork(m, node, kids, cnt, ex, ey, ang, len * 0.78, width, depth, rootAlloc, sg.r1, vp, hover, sel);
-    // fruit: the biggest files of this folder hang around the tip, radius by size
-    int fi = 0;
-    const double golden = 2.399963229728653;
-    for (uint32_t j = 0; j < n.count && fi < 40; j++) {
+    if (cnt > 0) Fork(m, node, kids, cnt, ex, ey, ang, len * 0.78, width, depth, rootAlloc, sg.r1, a0, a1, vp, hover, sel);
+    // fruit: the biggest files of this folder hang in a bunch under the tip, each on its own stalk,
+    // placed along a spiral at the first spot where it touches none of its neighbours
+    struct F { double x, y, r; };
+    F bunch[40]; int nb = 0;
+    double tipR = width * 0.5;
+    for (uint32_t j = 0; j < n.count && nb < 40; j++) {
         uint32_t c = k[j];
         if (!m.Live(c) || !m.n[c].alloc || (m.n[c].flags & NF_DIR)) continue;
         double r = 0.55 * std::sqrt((double)m.n[c].alloc / rootAlloc);
         double rs = r * camS;
         if (rs < 0.5) break;  // files are sorted by size: the rest are smaller still
-        double a = fi * golden + Hash01(c) * 0.6;
-        double dd = width * 0.7 + r * 1.15 + std::sqrt((double)fi) * r * 1.9;
-        double fx = ex + std::cos(a) * dd, fy = ey + std::sin(a) * dd * 0.8 + r * 0.6;
+        double fx = ex, fy = ey + tipR + r * 1.6;
+        for (int step = 0; step < 400; step++) {
+            double a = 1.5708 + (step & 1 ? 1 : -1) * (step / 2) * 0.33;  // start straight down, then fan out both ways
+            double d = tipR + r * 1.6 + (step / 12) * r * 1.4;
+            double tx = ex + std::cos(a) * d, ty = ey + std::sin(a) * d;
+            bool clash = false;
+            for (int q = 0; q < nb && !clash; q++) { double dx = tx - bunch[q].x, dy = ty - bunch[q].y, rr = r + bunch[q].r; clash = dx * dx + dy * dy < rr * rr * 1.04; }
+            if (!clash) { fx = tx; fy = ty; break; }
+        }
+        bunch[nb++] = {fx, fy, r};
+        double cxs = (fx - camX) * camS + cx, cys = (fy - camY) * camS + cy;
+        // stalk from the tip to the top of the fruit
+        double vx = fx - ex, vy = fy - ey, vl = std::sqrt(vx * vx + vy * vy);
+        if (vl > r * 1.05 && rs > 1.5) {
+            SegInst st{};
+            st.x0 = (float)sx; st.y0 = (float)sy;
+            st.x1 = (float)(cxs - vx / vl * rs * 0.9); st.y1 = (float)(cys - vy / vl * rs * 0.9);
+            st.r0 = st.r1 = (float)std::clamp(rs * 0.07, 0.35, 2.5);
+            st.color = 0x8A9A6A; st.flags = 0;
+            segs.push_back(st);
+        }
         CircleInst ci{};
-        ci.cx = (float)((fx - camX) * camS + cx); ci.cy = (float)((fy - camY) * camS + cy); ci.r = (float)rs;
+        ci.cx = (float)cxs; ci.cy = (float)cys; ci.r = (float)rs;
         ci.rim = 1; ci.kind = 1 | (c == sel ? 16 : 0) | (c == hover ? 32 : 0);
         ci.ext = m.n[c].ext; ci.color = m.n[c].ext < m.exts.size() ? m.exts[m.n[c].ext].color : 0x808080;
         ci.depthFade = 0;
@@ -122,13 +143,12 @@ void LTree::Grow(const Model& m, uint32_t node, double px, double py, double ang
         hits.push_back({c, ci.cx, ci.cy, ci.cx, ci.cy, ci.r, true});
         placed.push_back({c, {fx, fy, r * 3}});
         if (rs > 22 * S) labels.push_back({c, ci.cx, ci.cy, ci.r, true});
-        fi++;
     }
 }
 
 void LTree::Fork(const Model& m, uint32_t owner, Kid* kids, int n, double px, double py, double ang, double len, double width, int depth,
-                 double rootAlloc, double parentR, D2D1_RECT_F vp, uint32_t hover, uint32_t sel) {
-    if (n == 1) { Grow(m, kids[0].node, px, py, ang, len, width * std::sqrt(kids[0].w / std::max(1.0, (double)m.n[owner].alloc)), depth + 1, rootAlloc, parentR, 0, vp, hover, sel); return; }
+                 double rootAlloc, double parentR, double a0, double a1, D2D1_RECT_F vp, uint32_t hover, uint32_t sel) {
+    if (n == 1) { Grow(m, kids[0].node, px, py, ang, len, width * std::sqrt(kids[0].w / std::max(1.0, (double)m.n[owner].alloc)), depth + 1, rootAlloc, parentR, 0, a0, a1, vp, hover, sel); return; }
     if (segs.size() + fruits.size() > 300000 || depth > 90) return;
     if (len * camS < 1.2) return;
     double sx = (px - camX) * camS + cx, sy = (py - camY) * camS + cy, reach = len * 4.6 * camS + 8;
@@ -140,14 +160,22 @@ void LTree::Fork(const Model& m, uint32_t owner, Kid* kids, int n, double px, do
     double ownerAlloc = std::max(1.0, (double)m.n[owner].alloc);
     double t = std::min(1.0, depth / 10.0);
     uint32_t col = HslColor(0.09 - 0.02 * t, 0.10 + 0.06 * t, 0.62 + 0.30 * t);
+    double mid = a0 + (a1 - a0) * (std::sqrt(wl) / (std::sqrt(wl) + std::sqrt(wr)));  // dampened: small halves still get room
     auto side = [&](Kid* g, int gn, double gw, double sign) {
         double frac = gw / tot;
         double theta = 0.42 * (1.15 - 0.6 * frac);      // the heavier half bends less
         double a2 = ang + sign * theta;
+        // each half owns its share of the parent's sector: pull the branch most of the way inside it
+        double lo0 = sign < 0 ? a0 : mid, hi0 = sign < 0 ? mid : a1;
+        // the half's sector, widened a little so crowns can still curl (a hard wall makes brooms)
+        double cmid = (lo0 + hi0) / 2, half = std::max((hi0 - lo0) * 0.5 * 1.45, 0.10);
+        double lo = cmid - half, hi = cmid + half;
+        double inside = std::clamp(a2, lo, hi);
+        a2 = a2 + (inside - a2) * 0.55;
         double l2 = len * (0.86 + 0.14 * frac);
         double w2 = width * std::sqrt(gw / ownerAlloc);
         double ex = px + std::sin(a2) * l2, ey = py - std::cos(a2) * l2;
-        if (gn == 1) { Grow(m, g[0].node, px, py, a2, l2, w2, depth + 1, rootAlloc, parentR, 0, vp, hover, sel); return; }
+        if (gn == 1) { Grow(m, g[0].node, px, py, a2, l2, w2, depth + 1, rootAlloc, parentR, 0, lo, hi, vp, hover, sel); return; }
         SegInst sg{};
         sg.x0 = (float)sx; sg.y0 = (float)sy;
         sg.x1 = (float)((ex - camX) * camS + cx); sg.y1 = (float)((ey - camY) * camS + cy);
@@ -155,7 +183,7 @@ void LTree::Fork(const Model& m, uint32_t owner, Kid* kids, int n, double px, do
         sg.color = col; sg.flags = 0;
         segs.push_back(sg);
         hits.push_back({owner, sg.x0, sg.y0, sg.x1, sg.y1, std::max(sg.r0, 3.f), false});
-        Fork(m, owner, g, gn, ex, ey, a2, l2 * 0.80, width, depth + 1, rootAlloc, sg.r1, vp, hover, sel);
+        Fork(m, owner, g, gn, ex, ey, a2, l2 * 0.80, width, depth + 1, rootAlloc, sg.r1, lo, hi, vp, hover, sel);
     };
     side(L, nl, wl, -1);
     side(R, nr, wr, +1);

@@ -48,9 +48,9 @@ void InstallCrashHandler();
 #define WM_UPDATEREADY (WM_APP + 8)
 
 // ---------- theme ----------
-static const uint32_t C_BG = 0x17191D, C_PANEL = 0x1E2125, C_HDR = 0x262A30, C_LINE = 0x31353C, C_TEXT = 0xE4E7EB,
-                      C_DIM = 0x8A929C, C_ACC = 0x3D8BFD, C_SEL = 0x1D4A86, C_ALT = 0x212428, C_BAR = 0x2E6BC0,
-                      C_WARN = 0xF0B030, C_FOLDER = 0xE8C15A;
+static const uint32_t C_BG = 0x0C0E12, C_PANEL = 0x14171D, C_HDR = 0x14171D, C_LINE = 0x232933, C_TEXT = 0xE7EAF0,
+                      C_DIM = 0x7B8594, C_ACC = 0x6C8CFF, C_SEL = 0x1F2D52, C_ALT = 0x14171D, C_BAR = 0x5B7BF0,
+                      C_WARN = 0xF2B544, C_FOLDER = 0xF0C35C, C_HOVER = 0x1B2029, C_CHIP = 0x181C23, C_MAPBG = 0x101317;
 
 static inline D2D1_RECT_F RC(float l, float t, float r, float b) { return D2D1::RectF(l, t, r, b); }
 static inline bool In(const D2D1_RECT_F& r, float x, float y) { return x >= r.left && x < r.right && y >= r.top && y < r.bottom; }
@@ -111,6 +111,12 @@ public:
     TextCache tc;
     ComPtr<IDWriteTextFormat> fL, fR, fC, fB, fSmall, fBig, fLab[4], fLabR[4];
     ComPtr<ID2D1PathGeometry> triOpen, triClosed;
+    const wchar_t* uiFont = L"Segoe UI";
+    int hoverRow = -1, hoverType = -1;
+    void Card(D2D1_RECT_F r, bool fill = true);
+    void MapFrame(D2D1_RECT_F r);
+    void ViewIcon(int v, float cx, float cy, uint32_t col);
+    void Ring(float cx, float cy, float r, double frac, uint32_t col);
 
     std::unique_ptr<Model> model;
     uint64_t modelGen = 0, modelVer = 0;
@@ -283,8 +289,8 @@ public:
     void DrawMap();
     void DrawStatus();
     void DrawScrollbar(D2D1_RECT_F area, int total, int top, int vis, int id);
-    float RowH() const { return std::round(21 * S); }
-    float HdrH() const { return std::round(24 * S); }
+    float RowH() const { return std::round(24 * S); }
+    float HdrH() const { return std::round(28 * S); }
     std::wstring TypeName(const std::wstring& ext);
     void TypeWorker();
 };
@@ -293,9 +299,15 @@ static App* g_app = nullptr;
 
 // ================= setup =================
 void App::CreateFonts() {
+    {   // Windows 11 ships Segoe UI Variable; fall back to Segoe UI elsewhere
+        ComPtr<IDWriteFontCollection> fc; g.dw()->GetSystemFontCollection(&fc);
+        UINT32 idx = 0; BOOL ok = FALSE;
+        if (fc) fc->FindFamilyName(L"Segoe UI Variable Text", &idx, &ok);
+        uiFont = ok ? L"Segoe UI Variable Text" : L"Segoe UI";
+    }
     auto mk = [&](float px, DWRITE_FONT_WEIGHT w, DWRITE_TEXT_ALIGNMENT al, ComPtr<IDWriteTextFormat>& out) {
         out.Reset();
-        g.dw()->CreateTextFormat(L"Segoe UI", nullptr, w, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, px, L"ru-ru", &out);
+        g.dw()->CreateTextFormat(uiFont, nullptr, w, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, px, L"ru-ru", &out);
         out->SetTextAlignment(al);
         out->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
         out->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
@@ -1299,33 +1311,130 @@ void App::TypeWorker() {
 // ================= layout =================
 void App::Layout() {
     float W = (float)g.width, H = (float)g.height;
-    float tb = std::round(46 * S), sb = std::round(24 * S);
+    float tb = std::round(56 * S), sb = std::round(30 * S), G = std::round(8 * S);
     rcTool = RC(0, 0, W, tb);
     rcStatus = RC(0, H - sb, W, H);
     float top = tb, bot = H - sb;
-    float tabs = std::round(30 * S);
+    float tabs = std::round(40 * S);
     if (view == 0) {
         float sy = std::round(top + (bot - top) * splitY);
         float sx = std::round(W * splitX);
-        rcLeft = RC(0, top, sx, sy);
-        rcTypes = RC(sx + 4 * S, top, W, sy);
-        rcMap = RC(0, sy + 4 * S, W, bot);
+        rcLeft = RC(G, top, sx - G / 2, sy - G / 2);
+        rcTypes = RC(sx + G / 2, top, W - G, sy - G / 2);
+        rcMap = RC(G, sy + G / 2, W - G, bot);
     } else if (Side()) {
         float sx = std::round(W * bubSplit);
-        rcLeft = RC(0, top, sx, bot);
+        rcLeft = RC(G, top, sx - G / 2, bot);
         rcTypes = RC(0, 0, 0, 0);
-        rcMap = RC(sx + 4 * S, top, W, bot);
+        rcMap = RC(sx + G / 2, top, W - G, bot);
     } else {
         rcLeft = RC(0, 0, 0, 0);
         rcTypes = RC(0, 0, 0, 0);
-        rcMap = RC(0, top, W, bot);
+        rcMap = RC(G, top, W - G, bot);
     }
     rcTabs = RC(rcLeft.left, rcLeft.top, rcLeft.right, rcLeft.top + tabs);
-    rcList = RC(rcLeft.left, rcLeft.top + tabs, rcLeft.right, rcLeft.bottom);
+    rcList = RC(rcLeft.left + 2 * S, rcLeft.top + tabs, rcLeft.right - 2 * S, rcLeft.bottom - 4 * S);
     if (leftTab == 1) {
-        rcFilter = RC(rcList.left + 6 * S, rcList.top + 4 * S, rcList.right - 6 * S, rcList.top + 28 * S);
-        rcList.top += 32 * S;
+        rcFilter = RC(rcList.left + 8 * S, rcList.top + 2 * S, rcList.right - 8 * S, rcList.top + 32 * S);
+        rcList.top += 38 * S;
     } else rcFilter = RC(0, 0, 0, 0);
+}
+
+void App::Card(D2D1_RECT_F r, bool fill) {
+    if (r.right - r.left < 2) return;
+    D2D1_ROUNDED_RECT rr{r, 10 * S, 10 * S};
+    if (fill) g.dc()->FillRoundedRectangle(rr, g.Brush(C_PANEL));
+    g.dc()->DrawRoundedRectangle(rr, g.Brush(C_LINE), 1.f);
+}
+
+void App::MapFrame(D2D1_RECT_F r) {
+    // the map is drawn by D3D into a plain rectangle: round its corners by painting them with the background
+    if (r.right - r.left < 30) return;
+    ComPtr<ID2D1Factory> fac; g.dc()->GetFactory(&fac);
+    float rad = 10 * S;
+    D2D1_POINT_2F cs[4] = {{r.left, r.top}, {r.right, r.top}, {r.right, r.bottom}, {r.left, r.bottom}};
+    float sxs[4] = {1, -1, -1, 1}, sys[4] = {1, 1, -1, -1};
+    for (int i = 0; i < 4; i++) {
+        ComPtr<ID2D1PathGeometry> pg;
+        if (FAILED(fac->CreatePathGeometry(&pg))) return;
+        ComPtr<ID2D1GeometrySink> sk; pg->Open(&sk);
+        D2D1_POINT_2F c = cs[i];
+        sk->BeginFigure(c, D2D1_FIGURE_BEGIN_FILLED);
+        sk->AddLine(D2D1::Point2F(c.x + sxs[i] * rad, c.y));
+        D2D1_ARC_SEGMENT arc{D2D1::Point2F(c.x, c.y + sys[i] * rad), D2D1::SizeF(rad, rad), 0,
+                             (sxs[i] * sys[i] > 0) ? D2D1_SWEEP_DIRECTION_COUNTER_CLOCKWISE : D2D1_SWEEP_DIRECTION_CLOCKWISE, D2D1_ARC_SIZE_SMALL};
+        sk->AddArc(arc);
+        sk->EndFigure(D2D1_FIGURE_END_CLOSED);
+        sk->Close();
+        g.dc()->FillGeometry(pg.Get(), g.Brush(C_BG));
+    }
+    Card(r, false);
+}
+
+void App::Ring(float cx, float cy, float r, double frac, uint32_t col) {
+    auto* dc = g.dc();
+    dc->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), r, r), g.Brush(0x2A303B), 3.2f * S);
+    frac = std::clamp(frac, 0.0, 0.9999);
+    if (frac <= 0.001) return;
+    ComPtr<ID2D1Factory> fac; dc->GetFactory(&fac);
+    ComPtr<ID2D1PathGeometry> pg;
+    if (FAILED(fac->CreatePathGeometry(&pg))) return;
+    ComPtr<ID2D1GeometrySink> sk; pg->Open(&sk);
+    double a = frac * 6.283185307;
+    sk->BeginFigure(D2D1::Point2F(cx, cy - r), D2D1_FIGURE_BEGIN_HOLLOW);
+    D2D1_ARC_SEGMENT arc{D2D1::Point2F(cx + (float)std::sin(a) * r, cy - (float)std::cos(a) * r), D2D1::SizeF(r, r), 0,
+                         D2D1_SWEEP_DIRECTION_CLOCKWISE, frac > 0.5 ? D2D1_ARC_SIZE_LARGE : D2D1_ARC_SIZE_SMALL};
+    sk->AddArc(arc);
+    sk->EndFigure(D2D1_FIGURE_END_OPEN);
+    sk->Close();
+    ComPtr<ID2D1StrokeStyle> ss;
+    D2D1_STROKE_STYLE_PROPERTIES sp = D2D1::StrokeStyleProperties(D2D1_CAP_STYLE_ROUND, D2D1_CAP_STYLE_ROUND);
+    fac->CreateStrokeStyle(sp, nullptr, 0, &ss);
+    dc->DrawGeometry(pg.Get(), g.Brush(col), 3.2f * S, ss.Get());
+}
+
+void App::ViewIcon(int v, float x, float y, uint32_t col) {
+    // tiny line icons for the view switcher, 14 px box centred on (x, y)
+    auto* dc = g.dc();
+    auto* b = g.Brush(col);
+    float u = S;
+    switch (v) {
+    case 0:  // classic: list + tiles
+        for (int i = 0; i < 3; i++) dc->FillRectangle(RC(x - 7 * u, y - 5 * u + i * 4 * u, x - 1 * u, y - 4 * u + i * 4 * u), b);
+        dc->FillRectangle(RC(x + 1 * u, y - 6 * u, x + 7 * u, y + 6 * u), b);
+        break;
+    case 1:  // bubbles
+        dc->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(x, y), 7 * u, 7 * u), b, 1.4f * u);
+        dc->FillEllipse(D2D1::Ellipse(D2D1::Point2F(x - 2 * u, y + 1 * u), 3 * u, 3 * u), b);
+        dc->FillEllipse(D2D1::Ellipse(D2D1::Point2F(x + 3 * u, y - 2 * u), 1.8f * u, 1.8f * u), b);
+        break;
+    case 2:  // tiles
+        dc->FillRectangle(RC(x - 7 * u, y - 7 * u, x + 1 * u, y + 7 * u), b);
+        dc->FillRectangle(RC(x + 2 * u, y - 7 * u, x + 7 * u, y - 1 * u), b);
+        dc->FillRectangle(RC(x + 2 * u, y, x + 7 * u, y + 7 * u), b);
+        break;
+    case 3:  // sunburst
+        dc->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(x, y), 7 * u, 7 * u), b, 2.2f * u);
+        dc->FillEllipse(D2D1::Ellipse(D2D1::Point2F(x, y), 2.5f * u, 2.5f * u), b);
+        break;
+    case 4:  // flame
+        dc->FillRectangle(RC(x - 7 * u, y - 7 * u, x + 7 * u, y - 4 * u), b);
+        dc->FillRectangle(RC(x - 7 * u, y - 2.5f * u, x + 2 * u, y + 0.5f * u), b);
+        dc->FillRectangle(RC(x - 7 * u, y + 2 * u, x - 2 * u, y + 5 * u), b);
+        break;
+    case 5:  // city
+        dc->FillRectangle(RC(x - 7 * u, y - 1 * u, x - 3 * u, y + 7 * u), b);
+        dc->FillRectangle(RC(x - 2 * u, y - 7 * u, x + 2 * u, y + 7 * u), b);
+        dc->FillRectangle(RC(x + 3 * u, y - 3 * u, x + 7 * u, y + 7 * u), b);
+        break;
+    case 6:  // tree
+        dc->DrawLine(D2D1::Point2F(x, y + 7 * u), D2D1::Point2F(x, y), b, 1.6f * u);
+        dc->DrawLine(D2D1::Point2F(x, y), D2D1::Point2F(x - 5 * u, y - 6 * u), b, 1.4f * u);
+        dc->DrawLine(D2D1::Point2F(x, y), D2D1::Point2F(x + 5 * u, y - 6 * u), b, 1.4f * u);
+        dc->FillEllipse(D2D1::Ellipse(D2D1::Point2F(x + 5 * u, y - 6 * u), 1.8f * u, 1.8f * u), b);
+        dc->FillEllipse(D2D1::Ellipse(D2D1::Point2F(x - 5 * u, y - 6 * u), 1.8f * u, 1.8f * u), b);
+        break;
+    }
 }
 
 // ================= drawing =================
@@ -1347,33 +1456,38 @@ static std::wstring FmtDate(uint32_t t) {
 
 void App::DrawToolbar() {
     auto* dc = g.dc();
-    dc->FillRectangle(rcTool, g.Brush(C_PANEL));
-    dc->FillRectangle(RC(0, rcTool.bottom - 1, rcTool.right, rcTool.bottom), g.Brush(C_LINE));
-    float x = 10 * S, y0 = 7 * S, y1 = rcTool.bottom - 7 * S;
-    // logo
-    Text(L"WarpTree", RC(x, y0, x + 90 * S, y1), fBig.Get(), C_TEXT);
-    x += 92 * S;
-    auto button = [&](const std::wstring& label, int id, bool active, float w, uint32_t accent = C_ACC) {
-        D2D1_RECT_F r = RC(x, y0, x + w, y1);
+    float y0 = 10 * S, y1 = rcTool.bottom - 8 * S, h = y1 - y0;
+    float x = 14 * S;
+    // logo: three nested circles and the name
+    {
+        float cx = x + 12 * S, cy = (y0 + y1) / 2;
+        dc->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), 12 * S, 12 * S), g.Brush(0x24345E));
+        dc->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx - 3 * S, cy + 3 * S), 6.5f * S, 6.5f * S), g.Brush(0x41C9B4));
+        dc->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx + 5 * S, cy - 4 * S), 3.6f * S, 3.6f * S), g.Brush(0xF29D38));
+        Text(L"WarpTree", RC(cx + 18 * S, y0 - 2 * S, cx + 120 * S, cy + 6 * S), fBig.Get(), C_TEXT);
+        Text(WT_VERSION_W, RC(cx + 18 * S, cy + 3 * S, cx + 120 * S, y1 + 2 * S), fSmall.Get(), C_DIM);
+        x = cx + 112 * S;
+    }
+    auto pill = [&](const std::wstring& label, int id, float w, uint32_t fillCol, uint32_t textCol, bool ghost) {
+        D2D1_RECT_F r = RC(x, y0 + 2 * S, x + w, y1 - 2 * S);
         bool hot = In(r, mx, my);
-        D2D1_ROUNDED_RECT rr{r, 5 * S, 5 * S};
-        dc->FillRoundedRectangle(rr, g.Brush(active ? accent : (hot ? 0x343942 : 0x2A2E35), active ? 0.9f : 1.f));
-        Text(label, RC(r.left + 4 * S, r.top, r.right - 4 * S, r.bottom), fC.Get(), active ? 0xFFFFFF : C_TEXT);
+        D2D1_ROUNDED_RECT rr{r, 8 * S, 8 * S};
+        if (ghost) { if (hot) dc->FillRoundedRectangle(rr, g.Brush(C_HOVER)); }
+        else dc->FillRoundedRectangle(rr, g.Brush(fillCol, hot ? 1.f : 0.88f));
+        Text(label, RC(r.left + 6 * S, r.top, r.right - 6 * S, r.bottom), fC.Get(), textCol);
         btns.push_back({r, id});
         x += w + 6 * S;
     };
-    // budget: everything must fit in one row, so chips and the boost button shrink on narrow windows
+    // space budget for one row
     float total = rcTool.right - rcTool.left;
-    float needRight = 7 * (64 + 6) * S + 52 * S + 20 * S;
-    float leftButtons = (84 + 70 + 76 + 18 + 12) * S;
-    bool compact = total - x - needRight - leftButtons - (elevated ? 0 : 170 * S) - drives.size() * 124 * S < 0;
-    float boostW = elevated ? 0 : (compact ? 86 * S : 164 * S);
-    float chipW = std::clamp((total - x - needRight - leftButtons - boostW - 12 * S) / std::max<size_t>(1, drives.size()) - 6 * S, 64 * S, 118 * S);
-    // drive chips
+    float segNeed = 7 * 40 * S + 12 * S;                                    // the view switcher at its smallest (icons only)
+    float rightFixed = segNeed + 50 * S + (elevated ? 0 : 96 * S) + (updVersion.empty() ? 0 : 130 * S) + 24 * S;
+    float leftButtons = (88 + 78 + 86 + 18) * S;
+    float chipRoom = total - x - rightFixed - leftButtons;
+    float chipW = std::clamp(chipRoom / std::max<size_t>(1, drives.size()) - 6 * S, 46 * S, 150 * S);
     for (size_t i = 0; i < drives.size(); i++) {
         auto& d = drives[i];
-        float w = chipW;
-        D2D1_RECT_F r = RC(x, y0, x + w, y1);
+        D2D1_RECT_F r = RC(x, y0, x + chipW, y1);
         bool hot = In(r, mx, my);
         bool scanned = false, scanning = false;
         if (model) for (auto& v : model->vols) if (v.root.size() == 3 && towupper(v.root[0]) == d.letter) scanned = true;
@@ -1381,86 +1495,107 @@ void App::DrawToolbar() {
         for (auto& j : jobs) if (j->target.size() == 3 && towupper(j->target[0]) == d.letter) { scanning = true; prog = j->prog; }
         bool selDrive = false;
         if (model && sel != NONE) { int v = model->VolumeOf(sel); if (v >= 0 && model->vols[v].root.size() == 3 && towupper(model->vols[v].root[0]) == d.letter) selDrive = true; }
-        D2D1_ROUNDED_RECT rr{r, 5 * S, 5 * S};
-        dc->FillRoundedRectangle(rr, g.Brush(hot ? 0x343942 : 0x2A2E35));
-        if (selDrive) dc->DrawRoundedRectangle(rr, g.Brush(C_ACC), 1.5f * S);
+        D2D1_ROUNDED_RECT rr{r, 9 * S, 9 * S};
+        dc->FillRoundedRectangle(rr, g.Brush(hot ? C_HOVER : C_CHIP));
+        dc->DrawRoundedRectangle(rr, g.Brush(selDrive ? C_ACC : C_LINE), selDrive ? 1.6f * S : 1.f);
         double used = d.total ? 1.0 - (double)d.freeBytes / d.total : 0;
-        D2D1_RECT_F bar = RC(r.left + 6 * S, r.bottom - 7 * S, r.right - 6 * S, r.bottom - 4 * S);
-        dc->FillRectangle(bar, g.Brush(0x41464F));
-        uint32_t bc = used > 0.95 ? 0xE04848 : (used > 0.85 ? C_WARN : C_ACC);
-        dc->FillRectangle(RC(bar.left, bar.top, bar.left + (float)((bar.right - bar.left) * used), bar.bottom), g.Brush(bc));
-        wchar_t lab[96];
-        if (scanning) _snwprintf_s(lab, _TRUNCATE, L"%c:  %s…", d.letter, FormatCount(prog).c_str());
-        else _snwprintf_s(lab, _TRUNCATE, T(L"%c:  %s своб.", L"%c:  %s free"), d.letter, FormatSize(d.freeBytes).c_str());
-        Text(lab, RC(r.left + 7 * S, r.top + 1 * S, r.right - 4 * S, r.bottom - 7 * S), scanned ? fB.Get() : fL.Get(), scanning ? C_WARN : (scanned ? C_TEXT : C_DIM));
+        uint32_t rc = used > 0.95 ? 0xF06464 : (used > 0.85 ? C_WARN : C_ACC);
+        float rcx = r.left + 19 * S, rcy = (r.top + r.bottom) / 2;
+        Ring(rcx, rcy, 10 * S, scanning ? std::fmod(NowSec() * 0.8, 1.0) : used, scanning ? C_WARN : rc);
+        wchar_t letter[4] = {d.letter, 0};
+        Text(letter, RC(rcx - 10 * S, rcy - 10 * S, rcx + 10 * S, rcy + 10 * S), fC.Get(), scanned ? C_TEXT : C_DIM);
+        if (chipW > 80 * S) {
+            wchar_t l1[64], l2[64];
+            _snwprintf_s(l1, _TRUNCATE, L"%c:\\ %s", d.letter, d.label.c_str());
+            if (scanning) _snwprintf_s(l2, _TRUNCATE, T(L"%s объектов…", L"%s items…"), FormatCount(prog).c_str());
+            else _snwprintf_s(l2, _TRUNCATE, T(L"%s свободно", L"%s free"), FormatSize(d.freeBytes).c_str());
+            Text(l1, RC(r.left + 36 * S, r.top + 2 * S, r.right - 6 * S, rcy + 2 * S), fB.Get(), scanned ? C_TEXT : C_DIM);
+            Text(l2, RC(r.left + 36 * S, rcy - 1 * S, r.right - 6 * S, r.bottom - 2 * S), fSmall.Get(), scanning ? C_WARN : C_DIM);
+        }
         btns.push_back({r, B_DRIVE + (int)i});
-        x += w + 6 * S;
+        x += chipW + 6 * S;
     }
-    x += 6 * S;
-    button(T(L"Все диски", L"All drives"), B_SCAN_ALL, false, 84 * S);
-    button(T(L"Папка…", L"Folder…"), B_FOLDER, false, 70 * S);
-    button(T(L"Обновить", L"Refresh"), B_RESCAN, false, 76 * S);
-    // view tabs on the right
-    // right group: language, boost, 7 views; the view buttons shrink to whatever room the left group leaves
-    float fixedW = 52 * S + (elevated ? 0 : boostW + 6 * S) + 7 * 6 * S + 10 * S;
-    float room = rcTool.right - x - 12 * S - fixedW;
-    float vw = std::clamp(room / 7, 58 * S, 92 * S);
-    float rx = std::max(x + 8 * S, rcTool.right - 10 * S - vw * 7 - 6 * S * 7 - (elevated ? 0 : boostW + 6 * S) - 52 * S);
-    float save = x;
-    x = rx;
-    if (!updVersion.empty()) {
-        float sx = x; x = std::max(save + 8 * S, rx - 118 * S);
-        button(updBusy ? T(L"Скачиваю…", L"Downloading…") : (std::wstring(T(L"⬆ Обновить до ", L"⬆ Update to ")) + updVersion).c_str(), B_UPDATE, true, 112 * S, 0x2E9E5B);
-        x = rx; (void)sx;
+    x += 4 * S;
+    pill(T(L"Все диски", L"All drives"), B_SCAN_ALL, 88 * S, 0, C_TEXT, true);
+    pill(T(L"Папка…", L"Folder…"), B_FOLDER, 78 * S, 0, C_TEXT, true);
+    pill(T(L"Обновить", L"Refresh"), B_RESCAN, 86 * S, 0, C_TEXT, true);
+    float leftEnd = x;
+    // right side: segmented view switcher, then language / boost / update before it
+    const wchar_t* names[7] = {T(L"Классика", L"Classic"), T(L"Пузыри", L"Bubbles"), T(L"Плитки", L"Tiles"), T(L"Солнце", L"Sunburst"),
+                               T(L"Пламя", L"Flame"), T(L"Город 3D", L"3D City"), T(L"L-дерево", L"L-Tree")};
+    int ids[7] = {B_VIEW0, B_VIEW1, B_VIEW2, B_VIEW3, B_VIEW4, B_VIEW5, B_VIEW6};
+    float extra = 50 * S + (elevated ? 0 : 96 * S) + (updVersion.empty() ? 0 : 130 * S) + 18 * S;
+    float segRoom = rcTool.right - 14 * S - leftEnd - extra;
+    float segW = std::clamp(segRoom / 7, 40 * S, 104 * S);
+    bool labels = segW >= 78 * S;
+    float segTotal = segW * 7 + 8 * S;
+    float sx0 = rcTool.right - 14 * S - segTotal;
+    x = std::max(leftEnd + 6 * S, sx0 - extra + 12 * S);
+    if (!updVersion.empty())
+        pill(updBusy ? T(L"Скачиваю…", L"Downloading…") : (std::wstring(L"⬆ ") + updVersion).c_str(), B_UPDATE, 124 * S, 0x2FAE6A, 0xFFFFFF, false);
+    if (!elevated) pill(L"⚡ MFT", B_ELEVATE, 90 * S, 0xC48A1E, 0xFFFFFF, false);
+    pill(g_en ? L"EN" : L"RU", B_LANG, 44 * S, 0, C_DIM, true);
+    D2D1_RECT_F seg = RC(sx0, y0, sx0 + segTotal, y1);
+    D2D1_ROUNDED_RECT sr{seg, 10 * S, 10 * S};
+    dc->FillRoundedRectangle(sr, g.Brush(C_CHIP));
+    dc->DrawRoundedRectangle(sr, g.Brush(C_LINE), 1.f);
+    float sxp = seg.left + 4 * S;
+    for (int i = 0; i < 7; i++) {
+        D2D1_RECT_F r = RC(sxp, seg.top + 4 * S, sxp + segW, seg.bottom - 4 * S);
+        bool act = view == i, hot = In(r, mx, my);
+        D2D1_ROUNDED_RECT rr{r, 7 * S, 7 * S};
+        if (act) {
+            D2D1_ROUNDED_RECT glow{RC(r.left - 1, r.top - 1, r.right + 1, r.bottom + 1), 8 * S, 8 * S};
+            dc->FillRoundedRectangle(glow, g.Brush(C_ACC, 0.25f));
+            dc->FillRoundedRectangle(rr, g.Brush(C_ACC));
+        } else if (hot) dc->FillRoundedRectangle(rr, g.Brush(C_HOVER));
+        uint32_t tc2 = act ? 0xFFFFFF : (hot ? C_TEXT : C_DIM);
+        float iconX = labels ? r.left + 16 * S : (r.left + r.right) / 2;
+        ViewIcon(i, iconX, (r.top + r.bottom) / 2, tc2);
+        if (labels) Text(names[i], RC(r.left + 28 * S, r.top, r.right - 4 * S, r.bottom), fL.Get(), tc2);
+        btns.push_back({r, ids[i]});
+        sxp += segW;
     }
-    button(g_en ? L"EN" : L"RU", B_LANG, false, 46 * S);
-    if (!elevated) button(compact ? L"⚡ MFT" : T(L"⚡ Ускорить (MFT)", L"⚡ Boost (MFT)"), B_ELEVATE, true, boostW, 0xB07A10);
-    button(T(L"Классика", L"Classic"), B_VIEW0, view == 0, vw);
-    button(T(L"Пузыри", L"Bubbles"), B_VIEW1, view == 1, vw);
-    button(T(L"Плитки", L"Tiles"), B_VIEW2, view == 2, vw);
-    button(T(L"Солнце", L"Sunburst"), B_VIEW3, view == 3, vw);
-    button(T(L"Пламя", L"Flame"), B_VIEW4, view == 4, vw);
-    button(T(L"Город 3D", L"3D City"), B_VIEW5, view == 5, vw);
-    button(T(L"L-дерево", L"L-Tree"), B_VIEW6, view == 6, vw);
-    (void)save;
 }
 
 void App::DrawTabs() {
     auto* dc = g.dc();
-    dc->FillRectangle(rcTabs, g.Brush(C_PANEL));
-    float x = rcTabs.left + 6 * S;
+    Card(rcLeft);
+    float x = rcTabs.left + 10 * S;
     const wchar_t* names[2] = {T(L"Дерево", L"Tree"), T(L"Файлы", L"Files")};
+    D2D1_RECT_F box = RC(x, rcTabs.top + 8 * S, x + 172 * S, rcTabs.bottom - 4 * S);
+    D2D1_ROUNDED_RECT br{box, 8 * S, 8 * S};
+    dc->FillRoundedRectangle(br, g.Brush(C_BG));
     for (int i = 0; i < 2; i++) {
-        D2D1_RECT_F r = RC(x, rcTabs.top + 4 * S, x + 86 * S, rcTabs.bottom);
+        D2D1_RECT_F r = RC(box.left + 3 * S + i * 83 * S, box.top + 3 * S, box.left + 3 * S + (i + 1) * 83 * S, box.bottom - 3 * S);
         bool act = leftTab == i;
-        if (act) dc->FillRectangle(r, g.Brush(C_HDR));
+        D2D1_ROUNDED_RECT rr{r, 6 * S, 6 * S};
+        if (act) dc->FillRoundedRectangle(rr, g.Brush(0x262D3A));
         Text(names[i], r, fC.Get(), act ? C_TEXT : C_DIM);
-        if (act) dc->FillRectangle(RC(r.left, r.bottom - 2 * S, r.right, r.bottom), g.Brush(C_ACC));
         btns.push_back({r, B_TAB_TREE + i});
-        x += 90 * S;
     }
+    x = box.right;
     if (leftTab == 1) {
         wchar_t b[128];
         if (filterActive) _snwprintf_s(b, _TRUNCATE, T(L"%s файлов, ищу…", L"%s files, searching…"), FormatCount(fileRows.size()).c_str());
         else if (!filter.empty()) _snwprintf_s(b, _TRUNCATE, T(L"%s файлов · %.1f мс%s", L"%s files · %.1f ms%s"), FormatCount(fileRows.size()).c_str(), searchMs, searchIncremental ? T(L" (уточнение)", L" (narrowed)") : L"");
         else _snwprintf_s(b, _TRUNCATE, T(L"%s файлов", L"%s files"), FormatCount(fileRows.size()).c_str());
-        Text(b, RC(x + 10 * S, rcTabs.top, rcTabs.right - 8 * S, rcTabs.bottom), fR.Get(), C_DIM);
+        Text(b, RC(x + 10 * S, rcTabs.top + 4 * S, rcTabs.right - 12 * S, rcTabs.bottom), fR.Get(), C_DIM);
     } else if (model && !model->vols.empty()) {
         wchar_t b[128]; _snwprintf_s(b, _TRUNCATE, T(L"%s объектов в индексе", L"%s items indexed"), FormatCount(model->liveNodes - 1).c_str());
-        Text(b, RC(x + 10 * S, rcTabs.top, rcTabs.right - 8 * S, rcTabs.bottom), fR.Get(), C_DIM);
+        Text(b, RC(x + 10 * S, rcTabs.top + 4 * S, rcTabs.right - 12 * S, rcTabs.bottom), fR.Get(), C_DIM);
     }
 }
 
 void App::DrawScrollbar(D2D1_RECT_F a, int total, int top, int vis, int id) {
     if (total <= vis) return;
     float w = 9 * S;
-    D2D1_RECT_F tr = RC(a.right - w, a.top, a.right, a.bottom);
-    g.dc()->FillRectangle(tr, g.Brush(0x1A1C20));
+    D2D1_RECT_F tr = RC(a.right - w, a.top + 2 * S, a.right - 1 * S, a.bottom - 6 * S);
     float h = tr.bottom - tr.top;
     float th = std::max(24 * S, h * vis / total);
     float ty = tr.top + (h - th) * top / std::max(1, total - vis);
     D2D1_ROUNDED_RECT rr{RC(tr.left + 2 * S, ty, tr.right - 2 * S, ty + th), 3 * S, 3 * S};
-    g.dc()->FillRoundedRectangle(rr, g.Brush(drag == id ? 0x6A717C : 0x4A505A));
+    g.dc()->FillRoundedRectangle(rr, g.Brush(drag == id ? 0x5C6678 : 0x343B47));
 }
 
 static void Attrs(uint16_t f, wchar_t* b) {
@@ -1481,6 +1616,7 @@ void App::DrawTree(D2D1_RECT_F a) {
     const wchar_t* hdr[9] = {T(L"Папка", L"Folder"), T(L"% от родителя", L"% of parent"), T(L"Размер", L"Size"), T(L"На диске", L"Allocated"), T(L"Объектов", L"Items"), T(L"Файлов", L"Files"), T(L"Папок", L"Folders"), T(L"Изменён", L"Modified"), T(L"Атриб.", L"Attr.")};
     dc->PushAxisAlignedClip(a, D2D1_ANTIALIAS_MODE_ALIASED);
     dc->FillRectangle(RC(a.left, a.top, a.right, a.top + hh), g.Brush(C_HDR));
+    dc->FillRectangle(RC(a.left + 8 * S, a.top + hh - 1, a.right - 8 * S, a.top + hh), g.Brush(C_LINE));
     float x = a.left;
     float cx[10];
     for (int c = 0; c < 9; c++) {
@@ -1509,8 +1645,11 @@ void App::DrawTree(D2D1_RECT_F a) {
         float y = a.top + hh + r * rh;
         D2D1_RECT_F rr = RC(a.left, y, a.right, y + rh);
         bool isSel = row.node == sel;
-        if (isSel) dc->FillRectangle(rr, g.Brush(C_SEL));
-        else if ((treeTop + r) & 1) dc->FillRectangle(rr, g.Brush(C_ALT));
+        D2D1_ROUNDED_RECT rrr{RC(rr.left + 4 * S, rr.top + 1, rr.right - 12 * S, rr.bottom - 1), 6 * S, 6 * S};
+        if (isSel) {
+            dc->FillRoundedRectangle(rrr, g.Brush(C_SEL));
+            dc->FillRectangle(RC(rr.left + 4 * S, rr.top + 4 * S, rr.left + 7 * S, rr.bottom - 4 * S), g.Brush(C_ACC));
+        } else if (treeTop + r == hoverRow) dc->FillRoundedRectangle(rrr, g.Brush(C_HOVER));
         bool pend = n.flags & NF_PENDING;
         uint32_t tcol = pend ? 0x5A6068 : C_TEXT;
         bool dir = n.flags & NF_DIR;
@@ -1551,9 +1690,14 @@ void App::DrawTree(D2D1_RECT_F a) {
         double pct = 100;
         if (par != NONE && par != 0 && m.n[par].alloc) pct = 100.0 * n.alloc / m.n[par].alloc;
         else if (n.flags & NF_VOLROOT) { int v = m.VolumeOf(row.node); if (v >= 0 && m.vols[v].total) pct = 100.0 * n.alloc / m.vols[v].total; }
-        D2D1_RECT_F pr = RC(cx[1] + 4 * S, y + 3 * S, cx[2] - 4 * S, y + rh - 3 * S);
-        dc->FillRectangle(pr, g.Brush(0x2C3036));
-        dc->FillRectangle(RC(pr.left, pr.top, pr.left + (float)((pr.right - pr.left) * std::min(1.0, pct / 100)), pr.bottom), g.Brush(C_BAR, isSel ? 1.f : 0.85f));
+        D2D1_RECT_F pr = RC(cx[1] + 4 * S, y + 4 * S, cx[2] - 4 * S, y + rh - 4 * S);
+        D2D1_ROUNDED_RECT prr{pr, 4 * S, 4 * S};
+        dc->FillRoundedRectangle(prr, g.Brush(0x1E2430));
+        float pw = (float)((pr.right - pr.left) * std::min(1.0, pct / 100));
+        if (pw > 1) {
+            D2D1_ROUNDED_RECT fr{RC(pr.left, pr.top, pr.left + std::max(pw, 6 * S), pr.bottom), 4 * S, 4 * S};
+            dc->FillRoundedRectangle(fr, g.Brush(pct > 50 ? 0x6C8CFF : (pct > 10 ? 0x5B7BF0 : 0x4A63C4), isSel ? 1.f : 0.9f));
+        }
         _snwprintf_s(b, _TRUNCATE, L"%.1f %%", pct);
         Text(b, RC(pr.left + 2 * S, y, pr.right - 3 * S, y + rh), fR.Get(), 0xFFFFFF, 0.9f);
         Text(FormatSize(n.size), RC(cx[2], y, cx[3] - 6 * S, y + rh), fR.Get(), tcol);
@@ -1576,7 +1720,7 @@ void App::DrawFiles(D2D1_RECT_F a) {
     dc->FillRectangle(RC(a.left, rcTabs.bottom, a.right, a.bottom), g.Brush(C_PANEL));
     // filter box
     D2D1_ROUNDED_RECT fr{rcFilter, 4 * S, 4 * S};
-    dc->FillRoundedRectangle(fr, g.Brush(0x15171A));
+    dc->FillRoundedRectangle(fr, g.Brush(C_BG));
     dc->DrawRoundedRectangle(fr, g.Brush(filterFocus ? C_ACC : C_LINE), 1.f * S);
     D2D1_RECT_F ft = RC(rcFilter.left + 8 * S, rcFilter.top, rcFilter.right - 8 * S, rcFilter.bottom);
     if (filter.empty() && !filterFocus) Text(T(L"Поиск по имени, или *.mp4 для типа  (Ctrl+F)", L"Search by name, or *.mp4 for a type  (Ctrl+F)"), ft, fL.Get(), 0x5C636D);
@@ -1605,8 +1749,9 @@ void App::DrawFiles(D2D1_RECT_F a) {
             const Node& n = m.n[i];
             float y = a.top + hh + r * rh;
             D2D1_RECT_F rr = RC(a.left, y, a.right, y + rh);
-            if (i == sel) dc->FillRectangle(rr, g.Brush(C_SEL));
-            else if ((fileTop + r) & 1) dc->FillRectangle(rr, g.Brush(C_ALT));
+            D2D1_ROUNDED_RECT rrr{RC(rr.left + 4 * S, rr.top + 1, rr.right - 12 * S, rr.bottom - 1), 6 * S, 6 * S};
+            if (i == sel) { dc->FillRoundedRectangle(rrr, g.Brush(C_SEL)); dc->FillRectangle(RC(rr.left + 4 * S, rr.top + 4 * S, rr.left + 7 * S, rr.bottom - 4 * S), g.Brush(C_ACC)); }
+            else if (fileTop + r == hoverRow) dc->FillRoundedRectangle(rrr, g.Brush(C_HOVER));
             uint32_t ec = n.ext < m.exts.size() ? m.exts[n.ext].color : 0x808080;
             dc->FillRectangle(RC(c0 + 8 * S, y + rh * 0.24f, c0 + 17 * S, y + rh * 0.78f), g.Brush(ec));
             uint32_t tcol = (n.flags & NF_PENDING) ? 0x5A6068 : C_TEXT;
@@ -1623,10 +1768,11 @@ void App::DrawFiles(D2D1_RECT_F a) {
 
 void App::DrawTypes(D2D1_RECT_F a) {
     auto* dc = g.dc();
-    dc->FillRectangle(a, g.Brush(C_PANEL));
+    Card(a);
+    a = RC(a.left + 2 * S, a.top + 6 * S, a.right - 2 * S, a.bottom - 4 * S);
     float rh = RowH(), hh = HdrH();
     dc->PushAxisAlignedClip(a, D2D1_ANTIALIAS_MODE_ALIASED);
-    dc->FillRectangle(RC(a.left, a.top, a.right, a.top + hh), g.Brush(C_HDR));
+    dc->FillRectangle(RC(a.left + 8 * S, a.top + hh - 1, a.right - 8 * S, a.top + hh), g.Brush(C_LINE));
     float W = a.right - a.left;
     float c0 = a.left, c1 = a.left + 96 * S, c5 = a.right - 70 * S, c4 = c5 - 84 * S, c3 = c4 - 84 * S, c2 = c3 - 64 * S;
     if (c2 < c1 + 60 * S) c2 = c1 + 60 * S;
@@ -1649,8 +1795,9 @@ void App::DrawTypes(D2D1_RECT_F a) {
             const ExtInfo& x = m.exts[e];
             float y = a.top + hh + r * rh;
             D2D1_RECT_F rr = RC(a.left, y, a.right, y + rh);
-            if (e == typeSel) dc->FillRectangle(rr, g.Brush(C_SEL));
-            else if (e & 1) dc->FillRectangle(rr, g.Brush(C_ALT));
+            D2D1_ROUNDED_RECT rrr{RC(rr.left + 4 * S, rr.top + 1, rr.right - 12 * S, rr.bottom - 1), 6 * S, 6 * S};
+            if (e == typeSel) { dc->FillRoundedRectangle(rrr, g.Brush(C_SEL)); dc->FillRectangle(RC(rr.left + 4 * S, rr.top + 4 * S, rr.left + 7 * S, rr.bottom - 4 * S), g.Brush(C_ACC)); }
+            else if (e == hoverType) dc->FillRoundedRectangle(rrr, g.Brush(C_HOVER));
             dc->FillRectangle(RC(c0 + 8 * S, y + 4 * S, c0 + 20 * S, y + rh - 4 * S), g.Brush(x.color));
             std::wstring en = x.name.empty() ? T(L"(нет)", L"(none)") : L"." + x.name;
             Text(en, RC(c0 + 26 * S, y, c1, y + rh), fL.Get(), C_TEXT);
@@ -1937,8 +2084,7 @@ void App::DrawSliceLabels() {
 
 void App::DrawStatus() {
     auto* dc = g.dc();
-    dc->FillRectangle(rcStatus, g.Brush(C_PANEL));
-    dc->FillRectangle(RC(0, rcStatus.top, rcStatus.right, rcStatus.top + 1), g.Brush(C_LINE));
+
     std::wstring left;
     uint32_t show = hover != NONE ? hover : sel;
     if (model && show != NONE && show < model->n.size()) {
@@ -1958,8 +2104,18 @@ void App::DrawStatus() {
     } else if (building) right = T(L"Собираю дерево…", L"Building the tree…");
     if (pendingDeletes) right = T(L"Удаляю… ", L"Deleting… ") + right;
     float rw = std::min(560 * S, (rcStatus.right - rcStatus.left) * 0.45f);
-    Text(left, RC(10 * S, rcStatus.top, rcStatus.right - rw - 10 * S, rcStatus.bottom), fL.Get(), C_TEXT);
-    Text(right, RC(rcStatus.right - rw, rcStatus.top, rcStatus.right - 10 * S, rcStatus.bottom), fR.Get(), C_DIM);
+    auto pillText = [&](const std::wstring& t, float x0, float x1, IDWriteTextFormat* f, uint32_t col, bool right) {
+        if (t.empty() || x1 - x0 < 20) return;
+        IDWriteTextLayout* l = tc.Get(g.dw(), f, t.data(), (UINT32)t.size(), x1 - x0 - 20 * S, 22 * S);
+        DWRITE_TEXT_METRICS tm{}; if (l) l->GetMetrics(&tm);
+        float w = std::min(x1 - x0, tm.widthIncludingTrailingWhitespace + 22 * S);
+        float a = right ? x1 - w : x0;
+        D2D1_ROUNDED_RECT rr{RC(a, rcStatus.top + 4 * S, a + w, rcStatus.bottom - 5 * S), 10 * S, 10 * S};
+        dc->FillRoundedRectangle(rr, g.Brush(C_CHIP));
+        Text(t, RC(a + 10 * S, rcStatus.top + 3 * S, a + w - 8 * S, rcStatus.bottom - 4 * S), right ? fR.Get() : f, col);
+    };
+    pillText(left, 8 * S, rcStatus.right - rw - 14 * S, fL.Get(), C_TEXT, false);
+    pillText(right, rcStatus.right - rw, rcStatus.right - 8 * S, fR.Get(), C_DIM, true);
 }
 
 void App::Render() {
@@ -1972,6 +2128,7 @@ void App::Render() {
     g.BeginFrame(C_BG);
     // maps (GPU)
     animating = false;
+    if (rcMap.right > rcMap.left + 4) g.ClearRect(rcMap, C_MAPBG);
     g.GpuTimerBegin();
     if (model && !model->vols.empty() && rcMap.right > rcMap.left + 4) {
         if (view == 1) {
@@ -2046,6 +2203,7 @@ void App::Render() {
         Text(jobs.empty() ? (elevated ? T(L"Нажмите на диск сверху", L"Click a drive above") : T(L"Нажмите на диск сверху. Для мгновенной индексации через MFT нажмите «⚡ Ускорить» (права администратора)", L"Click a drive above. For instant MFT indexing press “⚡ Boost” (administrator rights)")) : T(L"Индексирую…", L"Indexing…"), rcMap, fC.Get(), C_DIM);
     }
     DrawMap();
+    MapFrame(rcMap);
     DrawToolbar();
     if (view != 2) {
         DrawTabs();
@@ -2521,7 +2679,7 @@ void App::OnMouseDown(float x, float y, bool dbl) {
     }
     if (view == 0 && In(rcTypes, x, y) && model) {
         focusArea = 1;
-        int r = (int)((y - rcTypes.top - HdrH()) / RowH());
+        int r = (int)((y - rcTypes.top - 6 * S - HdrH()) / RowH());
         if (r < 0) return;
         int e = typeTop + r;
         if (e >= 0 && e < (int)model->exts.size()) {
@@ -2656,6 +2814,12 @@ void App::OnMouseMove(float x, float y) {
         }
         return;
     case 10: colW[dragCol] = std::max(30.f, dragVal + (x - dragStart) / S); Invalidate(); return;
+    }
+    {
+        int hr = -1, ht = -1;
+        if (view != 2 && In(rcList, x, y) && y > rcList.top + HdrH()) hr = (leftTab == 0 ? treeTop : fileTop) + (int)((y - rcList.top - HdrH()) / RowH());
+        if (view == 0 && In(rcTypes, x, y) && y > rcTypes.top + 6 * S + HdrH()) ht = typeTop + (int)((y - rcTypes.top - 6 * S - HdrH()) / RowH());
+        if (hr != hoverRow || ht != hoverType) { hoverRow = hr; hoverType = ht; Invalidate(); }
     }
     uint32_t nh = NONE;
     if (model && In(rcMap, x, y)) {
