@@ -1,0 +1,47 @@
+#pragma once
+#include "common.h"
+#include <memory>
+
+struct ExtInfo {
+    std::wstring name;   // lower-case, without dot; empty = no extension
+    uint64_t size = 0, alloc = 0;
+    uint32_t files = 0;
+    uint32_t color = 0x808080;
+    std::wstring type;   // shell type name (filled lazily)
+    bool typeAsked = false;
+};
+
+struct VolInfo {
+    std::wstring root, label, fs;
+    uint64_t total = 0, freeBytes = 0;
+    bool mft = false;
+    double seconds = 0;
+    uint32_t node = 0;      // model index of the volume root
+    uint32_t offset = 0;    // first model index of this volume
+};
+
+struct Model {
+    std::vector<Node> n;
+    std::vector<wchar_t> names;
+    std::vector<uint32_t> kids;
+    std::vector<ExtInfo> exts;
+    std::vector<VolInfo> vols;
+    uint64_t liveNodes = 0;
+    double buildSeconds = 0;
+
+    std::wstring_view Name(uint32_t i) const { return {names.data() + n[i].nameOff, n[i].nameLen}; }
+    std::wstring Path(uint32_t i) const;
+    bool Live(uint32_t i) const { return (n[i].flags & (NF_LIVE | NF_DELETED)) == NF_LIVE; }
+    bool IsDir(uint32_t i) const { return (n[i].flags & NF_DIR) != 0; }
+    const uint32_t* Kids(uint32_t i) const { return kids.data() + n[i].first; }
+    int VolumeOf(uint32_t i) const;
+    uint32_t Dominant(uint32_t i) const;  // first file down the largest-child chain
+    // Mark i deleted and subtract its totals from all ancestors and from ext stats.
+    void Remove(uint32_t i, bool resort = true);
+    void Reposition(uint32_t i);  // move i (and its ancestors) back into size order among siblings
+};
+
+// Build the merged model; node 0 is the virtual "This PC" root.
+std::unique_ptr<Model> BuildModel(std::vector<std::shared_ptr<VolScan>> scans);
+std::shared_ptr<VolScan> ExtractScan(const Model& m, int vol);
+uint32_t ExtColor(size_t rank, const std::wstring& name);

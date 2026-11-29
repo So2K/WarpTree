@@ -1,0 +1,2835 @@
+// WarpTree: disk space analyser. Win32 + D3D11 (maps) + Direct2D/DirectWrite (UI).
+#include "views.h"
+#include "city.h"
+#include "ltree.h"
+#include <windowsx.h>
+#include <shellapi.h>
+#include <shlobj.h>
+#include <shobjidl.h>
+#include <dwmapi.h>
+#include <shlwapi.h>
+#include <execution>
+#include <cmath>
+#include <unordered_map>
+#include <unordered_set>
+#include <deque>
+#include <condition_variable>
+#include <functional>
+#include <psapi.h>
+#include <cstdio>
+
+// UI language: Russian or English, chosen in the toolbar (default: the system UI language).
+static bool g_en = false;
+static inline const wchar_t* T(const wchar_t* ru, const wchar_t* en) { return g_en ? en : ru; }
+extern const wchar_t* g_pcName;
+
+std::shared_ptr<VolScan> ScanTarget(const std::wstring& target, bool forceWalk, std::atomic<uint64_t>* prog, std::wstring* note, unsigned threads = 0);
+int RunBench(int argc, wchar_t** argv);
+std::shared_ptr<VolScan> MakeDemoScan();
+struct SearchQuery { std::vector<std::wstring> terms; uint32_t extId = NONE; bool hasExt = false; bool impossible = false; };
+SearchQuery ParseQuery(const Model& m, const std::wstring& q);
+bool QueryRefines(const std::wstring& nq, const std::wstring& oq, const Model& m);
+bool RunSearch(const Model& m, const uint32_t* src, size_t n, const SearchQuery& q, const std::atomic<uint64_t>& gen, uint64_t myGen, std::vector<uint32_t>& out, const uint64_t* masks);
+void BuildMasks(const Model& m, const std::vector<uint32_t>& files, std::vector<uint64_t>& out);
+void InstallCrashHandler();
+
+#define WM_SCANDONE (WM_APP + 1)
+#define WM_MODELREADY (WM_APP + 2)
+#define WM_DELDONE (WM_APP + 3)
+#define WM_TYPENAME (WM_APP + 4)
+#define WM_FILESREADY (WM_APP + 5)
+#define WM_SEARCHDONE (WM_APP + 6)
+
+// ---------- theme ----------
+static const uint32_t C_BG = 0x17191D, C_PANEL = 0x1E2125, C_HDR = 0x262A30, C_LINE = 0x31353C, C_TEXT = 0xE4E7EB,
+                      C_DIM = 0x8A929C, C_ACC = 0x3D8BFD, C_SEL = 0x1D4A86, C_ALT = 0x212428, C_BAR = 0x2E6BC0,
+                      C_WARN = 0xF0B030, C_FOLDER = 0xE8C15A;
+
+static inline D2D1_RECT_F RC(float l, float t, float r, float b) { return D2D1::RectF(l, t, r, b); }
+static inline bool In(const D2D1_RECT_F& r, float x, float y) { return x >= r.left && x < r.right && y >= r.top && y < r.bottom; }
+
+// ---------- text layout cache ----------
+struct TextCache {
+    struct E { ComPtr<IDWriteTextLayout> l; };
+    std::unordered_map<uint64_t, E> map;
+    IDWriteTextLayout* Get(IDWriteFactory* f, IDWriteTextFormat* fmt, const wchar_t* s, UINT32 len, float w, float h) {
+        uint64_t k = 1469598103934665603ull;
+        for (UINT32 i = 0; i < len; i++) k = (k ^ s[i]) * 1099511628211ull;
+        k ^= (uint64_t)(uintptr_t)fmt * 0x9E3779B97F4A7C15ull;
+        k ^= ((uint64_t)(uint32_t)(w * 4) << 20) ^ ((uint64_t)(uint32_t)(h * 4) << 42) ^ len;
+        auto it = map.find(k);
+        if (it != map.end()) return it->second.l.Get();
+        if (map.size() > 12000) map.clear();
+        ComPtr<IDWriteTextLayout> l;
+        if (FAILED(f->CreateTextLayout(s, len, fmt, std::max(1.f, w), std::max(1.f, h), &l))) return nullptr;
+        auto* p = l.Get();
+        map.emplace(k, E{l});
+        return p;
+    }
+};
+
+struct Row { uint32_t node; uint16_t depth; };
+struct Btn { D2D1_RECT_F r; int id; };
+
+enum { B_SCAN_ALL = 1, B_FOLDER, B_RESCAN, B_ELEVATE, B_VIEW0, B_VIEW1, B_VIEW2, B_TAB_TREE, B_TAB_FILES, B_UP, B_FIT, B_VIEW3 = 60, B_VIEW4 = 61, B_VIEW5 = 62, B_VIEW6 = 63, B_LANG = 64, B_DRIVE = 100 };
+
+struct Job {
+    std::wstring target;
+    std::atomic<uint64_t> prog{0};
+    std::atomic<bool> done{false};
+    std::shared_ptr<VolScan> res;
+    std::wstring note;
+    double t0 = 0;
+    std::thread th;
+};
+
+struct Drive { wchar_t letter; std::wstring label, fs; uint64_t total = 0, freeBytes = 0; UINT type = 0; };
+
+struct DelResult {
+    uint64_t modelGen;
+    bool permanent;
+    uint32_t node;
+    bool ok;
+    std::vector<uint32_t> removedFiles, removedDirs;  // permanent mode
+    uint32_t failed = 0;
+    double seconds = 0;
+    std::wstring path;
+};
+
+class App {
+public:
+    HWND hwnd = nullptr;
+    Gfx g;
+    float S = 1;
+    TextCache tc;
+    ComPtr<IDWriteTextFormat> fL, fR, fC, fB, fSmall, fBig, fLab[4], fLabR[4];
+    ComPtr<ID2D1PathGeometry> triOpen, triClosed;
+
+    std::unique_ptr<Model> model;
+    uint64_t modelGen = 0, modelVer = 0;
+    std::vector<std::shared_ptr<VolScan>> pendingScans;   // finished scans waiting for the next model build
+    std::vector<std::wstring> deferredDeletes;           // paths removed while a build was running
+    std::vector<std::unique_ptr<Job>> jobs;
+    bool building = false, pendingBuild = false;
+    std::vector<Drive> drives;
+    bool elevated = false;
+    std::wstring lastStat;
+
+    int view = 0;      // 0 classic, 1 bubbles, 2 tiles
+    int leftTab = 0;   // 0 tree, 1 files
+    std::vector<Row> rows;
+    std::vector<uint8_t> expanded;
+    uint32_t sel = NONE, hover = NONE;
+    int treeTop = 0, typeTop = 0, fileTop = 0;
+    int sortCol = 3; bool sortDesc = true;
+    float colW[9] = {360, 96, 84, 84, 76, 76, 68, 132, 64};
+    int typeSel = -1;
+    uint32_t hiExt = NONE;
+
+    std::vector<uint32_t> allFiles, fileRows;
+    std::vector<uint64_t> allMask, pendingMask;  // name signatures, same order as allFiles (built by the search worker)
+    std::wstring filter;
+    bool filterFocus = false;
+    int fileSel = -1;
+
+    Treemap tm;
+    Bubbles bub;
+    SliceView sv;   // sunburst (view 3) and flame (view 4)
+    City city;      // 3D (view 5)
+    LTree lt;       // L-tree (view 6)
+    bool deleteStarted = false, bombShot = false, bombDone = false;
+    double lastDragMove = 0; bool rightDown = false, midDown = false;
+    void CityKeys();
+    void BombDelete(uint32_t node);
+    void DrawCityLabels();
+    std::vector<int> cityLabelOrder;
+    bool Side() const { return view == 1 || view >= 3; }  // tree on the left, map on the right
+    void FlyMap(uint32_t node) {
+        if (!model || node == NONE) return;
+        uint32_t d = model->IsDir(node) ? node : model->n[node].parent;
+        if (view == 1) bub.FlyTo(*model, d, rcMap);
+        else if (view == 5) city.FlyTo(*model, node);
+        else if (view == 6) { if (!lt.FlyTo(node, rcMap)) lt.FlyTo(d, rcMap); }
+        else if (view >= 3) sv.ZoomTo(*model, d);
+    }
+    void DrawTreemapLabels();
+    void DrawSliceLabels();
+    double lastFrame = 0;
+    bool animating = false;
+
+    float splitX = 0.64f, splitY = 0.60f, bubSplit = 0.36f;
+    D2D1_RECT_F rcTool{}, rcLeft{}, rcTypes{}, rcMap{}, rcStatus{}, rcTabs{}, rcList{}, rcFilter{};
+    std::vector<Btn> btns;
+    int drag = 0; int dragCol = -1; float dragStart = 0, dragVal = 0;
+    float mx = 0, my = 0, downX = 0, downY = 0;
+    bool panMoved = false;
+    int focusArea = 0;  // 0 tree/list, 1 types, 2 map
+
+    std::mutex typeMu;
+    std::unordered_map<std::wstring, std::wstring> typeNames;
+    std::deque<std::wstring> typeQueue;
+    std::condition_variable typeCv;
+    std::unordered_set<std::wstring> typeAsked;
+    std::thread typeThread;
+    bool quitting = false;
+
+    std::wstring shotPath, flyPath; int shotFrames = 0;
+    bool perfMode = false, testRun = false; double renderMs = 0, segWalk = 0, segUi = 0, segPresent = 0;
+    void RunPerf();
+    bool demoMode = false;
+    std::wstring promoPath;
+    void RunPromo();
+    std::function<void()> beforePresent;
+    double fixedDt = 0;
+    std::wstring capTitle, capSub; float capAlpha = 0;
+    ComPtr<IDWriteTextFormat> fCap, fCapSub;
+    void RunUiTest();
+    void RunDelTest();
+    std::wstring delTestRoot;
+    bool uiTest = false;
+    double startTime = 0, firstModelTime = 0, allReady = 0;
+    std::wstring status;
+    uint32_t pendingDeletes = 0;
+    IContextMenu2* cm2 = nullptr;
+    IContextMenu3* cm3 = nullptr;
+
+    // ---- lifecycle ----
+    void CreateFonts();
+    void LoadSettings();
+    void SaveSettings();
+    void EnumDrives();
+    void StartScan(const std::wstring& target);
+    void OnScanDone();
+    void RequestBuild();
+    void OnModel(Model* m);
+    void Layout();
+    void Render();
+    void Invalidate() { InvalidateRect(hwnd, nullptr, FALSE); }
+
+    // ---- tree ----
+    void SortedKids(uint32_t node, std::vector<uint32_t>& out);
+    void AppendRows(uint32_t node, uint16_t depth, std::vector<Row>& out);
+    void BuildRows();
+    void Toggle(size_t row);
+    void Reveal(uint32_t node, bool flyBubbles);
+    int RowOf(uint32_t node) const;
+    uint32_t FindByPath(const std::wstring& p) const;
+    void SelectRow(int r);
+    void EnsureVisible(int r);
+    int VisibleRows() const;
+    uint32_t MapRoot() const;
+    uint32_t BubbleRoot() const;
+
+    // ---- files ----
+    void BuildAllFiles();
+    void PrepareFilesAsync();
+    void OnFilesReady(std::pair<uint64_t, std::vector<uint32_t>>* p);
+    std::thread filesThread;
+    std::vector<uint32_t> readyFiles; uint64_t readyFilesGen = 0;
+    void ApplyFilter();
+    void ApplyFilterSync();
+    void StopSearch();
+    void OnSearchDone();
+    bool filterActive = false;               // a search is running
+    std::thread searchThread;
+    std::atomic<uint64_t> searchGen{0};
+    std::mutex searchMu;
+    std::vector<uint32_t> searchOut, searchSrc;
+    uint64_t searchOutGen = 0, searchRunGen = 0;
+    std::wstring searchQueryRun, doneQuery;
+    uint64_t doneModelGen = ~0ull;
+    double searchMs = 0, searchT0 = 0; bool searchIncremental = false;
+
+    // ---- actions ----
+    void ContextMenu(uint32_t node, POINT screen);
+    void Delete(uint32_t node, bool permanent);
+    void OnDeleteDone(DelResult* r);
+    void PruneFiles();
+    void ShowInExplorer(uint32_t node);
+    void OpenItem(uint32_t node);  // the file itself with its default program (folders: show in Explorer)
+    void CopyPath(uint32_t node);
+    void Elevate();
+    void PickFolder();
+
+    // ---- input ----
+    void OnMouseDown(float x, float y, bool dbl);
+    void OnMouseUp(float x, float y);
+    void OnMouseMove(float x, float y);
+    void OnWheel(float x, float y, int delta);
+    void OnKey(WPARAM vk);
+    void OnChar(wchar_t c);
+    void OnRightClick(float x, float y);
+
+    // ---- drawing ----
+    void Text(const std::wstring_view& s, D2D1_RECT_F r, IDWriteTextFormat* f, uint32_t col, float a = 1.f);
+    void DrawToolbar();
+    void DrawTabs();
+    void DrawTree(D2D1_RECT_F area);
+    void DrawFiles(D2D1_RECT_F area);
+    void DrawTypes(D2D1_RECT_F area);
+    void DrawMap();
+    void DrawStatus();
+    void DrawScrollbar(D2D1_RECT_F area, int total, int top, int vis, int id);
+    float RowH() const { return std::round(21 * S); }
+    float HdrH() const { return std::round(24 * S); }
+    std::wstring TypeName(const std::wstring& ext);
+    void TypeWorker();
+};
+
+static App* g_app = nullptr;
+
+// ================= setup =================
+void App::CreateFonts() {
+    auto mk = [&](float px, DWRITE_FONT_WEIGHT w, DWRITE_TEXT_ALIGNMENT al, ComPtr<IDWriteTextFormat>& out) {
+        out.Reset();
+        g.dw()->CreateTextFormat(L"Segoe UI", nullptr, w, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, px, L"ru-ru", &out);
+        out->SetTextAlignment(al);
+        out->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+        out->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+        DWRITE_TRIMMING tr{DWRITE_TRIMMING_GRANULARITY_CHARACTER, 0, 0};
+        ComPtr<IDWriteInlineObject> sign;
+        g.dw()->CreateEllipsisTrimmingSign(out.Get(), &sign);
+        out->SetTrimming(&tr, sign.Get());
+    };
+    mk(12.5f * S, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING, fL);
+    mk(12.5f * S, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_TRAILING, fR);
+    mk(12.5f * S, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_CENTER, fC);
+    mk(12.5f * S, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING, fB);
+    mk(11.f * S, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING, fSmall);
+    mk(15.f * S, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING, fBig);
+    mk(30.f * S, DWRITE_FONT_WEIGHT_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING, fCap);
+    mk(17.f * S, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING, fCapSub);
+    float ls[4] = {11, 13, 16, 21};
+    for (int i = 0; i < 4; i++) {
+        mk(ls[i] * S, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_CENTER, fLab[i]);
+        mk(ls[i] * 0.85f * S, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_CENTER, fLabR[i]);
+    }
+    tc.map.clear();
+    ComPtr<ID2D1Factory> fac; g.dc()->GetFactory(&fac);
+    auto tri = [&](bool open, ComPtr<ID2D1PathGeometry>& out) {
+        out.Reset();
+        D2D1_POINT_2F p[3];
+        if (open) { p[0] = {-4 * S, -2 * S}; p[1] = {4 * S, -2 * S}; p[2] = {0, 3 * S}; }
+        else { p[0] = {-2 * S, -4 * S}; p[1] = {-2 * S, 4 * S}; p[2] = {3 * S, 0}; }
+        if (FAILED(fac->CreatePathGeometry(&out))) return;
+        ComPtr<ID2D1GeometrySink> sk; out->Open(&sk);
+        sk->BeginFigure(p[0], D2D1_FIGURE_BEGIN_FILLED); sk->AddLines(p + 1, 2); sk->EndFigure(D2D1_FIGURE_END_CLOSED); sk->Close();
+    };
+    tri(true, triOpen); tri(false, triClosed);
+}
+
+static std::wstring IniPath() {
+    wchar_t buf[MAX_PATH];
+    DWORD n = GetEnvironmentVariableW(L"LOCALAPPDATA", buf, MAX_PATH);
+    std::wstring d = n ? std::wstring(buf) + L"\\WarpTree" : L".";
+    CreateDirectoryW(d.c_str(), nullptr);
+    return d + L"\\warptree.ini";
+}
+
+void App::LoadSettings() {
+    std::wstring ini = IniPath();
+    {
+        int lang = GetPrivateProfileIntW(L"ui", L"lang", -1, ini.c_str());
+        if (lang < 0) lang = (PRIMARYLANGID(GetUserDefaultUILanguage()) == LANG_RUSSIAN || PRIMARYLANGID(LANGIDFROMLCID(GetUserDefaultLCID())) == LANG_RUSSIAN) ? 0 : 1;
+        g_en = lang == 1;
+        g_pcName = T(L"Этот компьютер", L"This PC");
+    }
+    view = GetPrivateProfileIntW(L"ui", L"view", 0, ini.c_str());
+    view = std::clamp(view, 0, 6);
+    wchar_t b[64];
+    GetPrivateProfileStringW(L"ui", L"splitX", L"0.64", b, 64, ini.c_str()); splitX = std::clamp((float)_wtof(b), 0.2f, 0.9f);
+    GetPrivateProfileStringW(L"ui", L"splitY", L"0.60", b, 64, ini.c_str()); splitY = std::clamp((float)_wtof(b), 0.15f, 0.9f);
+    GetPrivateProfileStringW(L"ui", L"bubSplit", L"0.36", b, 64, ini.c_str()); bubSplit = std::clamp((float)_wtof(b), 0.15f, 0.8f);
+}
+
+void App::SaveSettings() {
+    if (!shotPath.empty() || perfMode || testRun || demoMode) return;  // test runs never touch the user's settings
+    std::wstring ini = IniPath();
+    wchar_t b[64];
+    _snwprintf_s(b, _TRUNCATE, L"%d", view); WritePrivateProfileStringW(L"ui", L"view", b, ini.c_str());
+    WritePrivateProfileStringW(L"ui", L"lang", g_en ? L"1" : L"0", ini.c_str());
+    _snwprintf_s(b, _TRUNCATE, L"%.3f", splitX); WritePrivateProfileStringW(L"ui", L"splitX", b, ini.c_str());
+    _snwprintf_s(b, _TRUNCATE, L"%.3f", splitY); WritePrivateProfileStringW(L"ui", L"splitY", b, ini.c_str());
+    _snwprintf_s(b, _TRUNCATE, L"%.3f", bubSplit); WritePrivateProfileStringW(L"ui", L"bubSplit", b, ini.c_str());
+    std::wstring t;
+    if (model) for (auto& v : model->vols) { if (!t.empty()) t += L";"; t += v.root; }
+    if (!t.empty()) WritePrivateProfileStringW(L"scan", L"targets", t.c_str(), ini.c_str());
+}
+
+void App::EnumDrives() {
+    drives.clear();
+    DWORD mask = GetLogicalDrives();
+    for (int i = 0; i < 26; i++) {
+        if (!(mask & (1u << i))) continue;
+        Drive d; d.letter = (wchar_t)(L'A' + i);
+        wchar_t root[] = {d.letter, L':', L'\\', 0};
+        d.type = GetDriveTypeW(root);
+        if (d.type != DRIVE_FIXED && d.type != DRIVE_REMOVABLE && d.type != DRIVE_REMOTE) continue;
+        wchar_t vn[MAX_PATH + 1] = {}, fs[MAX_PATH + 1] = {};
+        if (d.type != DRIVE_REMOTE || true) GetVolumeInformationW(root, vn, MAX_PATH, nullptr, nullptr, nullptr, fs, MAX_PATH);
+        d.label = vn; d.fs = fs;
+        ULARGE_INTEGER a{}, t{}, f{};
+        if (GetDiskFreeSpaceExW(root, &a, &t, &f)) { d.total = t.QuadPart; d.freeBytes = f.QuadPart; }
+        if (d.total == 0) continue;
+        drives.push_back(d);
+    }
+}
+
+// ================= scanning =================
+void App::StartScan(const std::wstring& targetIn) {
+    if (demoMode) return;
+    std::wstring target = targetIn;
+    if (target.size() == 2 && target[1] == L':') target += L'\\';
+    for (auto& j : jobs) if (_wcsicmp(j->target.c_str(), target.c_str()) == 0) return;
+    auto j = std::make_unique<Job>();
+    j->target = target;
+    j->t0 = NowSec();
+    Job* jp = j.get();
+    HWND h = hwnd;
+    j->th = std::thread([jp, h] {
+        jp->res = ScanTarget(jp->target, false, &jp->prog, &jp->note);
+        jp->done = true;
+        PostMessageW(h, WM_SCANDONE, 0, 0);
+    });
+    jobs.push_back(std::move(j));
+    SetTimer(hwnd, 1, 60, nullptr);
+    Invalidate();
+}
+
+void App::OnScanDone() {
+    bool any = false;
+    for (size_t i = 0; i < jobs.size();) {
+        Job* j = jobs[i].get();
+        if (!j->done) { i++; continue; }
+        j->th.join();
+        if (j->res) {
+            auto& r = j->res;
+            wchar_t b[256];
+            size_t liveCount = 0;
+            for (auto& x : r->nodes) liveCount += (x.flags & NF_LIVE) != 0;
+            _snwprintf_s(b, _TRUNCATE, T(L"%s %s объектов за %.2f с (%s)%s%s", L"%s %s items in %.2f s (%s)%s%s"), r->root.c_str(), FormatCount(liveCount).c_str(), r->seconds,
+                       r->mft ? L"MFT" : T(L"обход папок", L"folder walk"), j->note.empty() ? L"" : L" · ", j->note.c_str());
+            lastStat = b;
+            bool replaced = false;
+            for (auto& s : pendingScans) if (_wcsicmp(s->root.c_str(), r->root.c_str()) == 0) { s = r; replaced = true; }
+            if (!replaced) pendingScans.push_back(r);
+            any = true;
+        }
+        jobs.erase(jobs.begin() + i);
+    }
+    if (jobs.empty()) KillTimer(hwnd, 1);
+    if (any) RequestBuild();
+    Invalidate();
+}
+
+void App::RequestBuild() {
+    if (building) { pendingBuild = true; return; }
+    building = true;
+    auto fresh = std::move(pendingScans);
+    pendingScans.clear();
+    const Model* old = model.get();  // read-only while building: the UI defers its own changes
+    HWND h = hwnd;
+    std::thread([fresh = std::move(fresh), old, h]() mutable {
+        std::vector<std::shared_ptr<VolScan>> all;
+        if (old)
+            for (int v = 0; v < (int)old->vols.size(); v++) {
+                bool replaced = false;
+                for (auto& f : fresh) if (_wcsicmp(f->root.c_str(), old->vols[v].root.c_str()) == 0) replaced = true;
+                if (!replaced) all.push_back(ExtractScan(*old, v));
+            }
+        for (auto& f : fresh) all.push_back(std::move(f));
+        fresh.clear();
+        auto m = BuildModel(std::move(all));
+        PostMessageW(h, WM_MODELREADY, 0, (LPARAM)m.release());
+    }).detach();
+}
+
+uint32_t App::FindByPath(const std::wstring& p) const {
+    if (!model || p.empty()) return NONE;
+    for (auto& v : model->vols) {
+        const std::wstring& r = v.root;
+        if (p.size() < r.size() && !(p.size() + 1 == r.size() && r.back() == L'\\')) continue;
+        if (_wcsnicmp(p.c_str(), r.c_str(), std::min(p.size(), r.size() - (r.back() == L'\\' ? 1 : 0))) != 0) continue;
+        size_t rl = r.size() - (r.back() == L'\\' ? 1 : 0);
+        if (p.size() > rl && p[rl] != L'\\' && r.back() != L'\\') continue;  // "C:\Foo" must not match "C:\Foobar"
+        uint32_t cur = v.node;
+        size_t pos = r.size();
+        if (pos > p.size()) return cur;
+        while (pos < p.size()) {
+            if (p[pos] == L'\\') { pos++; continue; }
+            size_t e = p.find(L'\\', pos);
+            if (e == std::wstring::npos) e = p.size();
+            std::wstring_view part(p.data() + pos, e - pos);
+            uint32_t found = NONE;
+            const uint32_t* k = model->Kids(cur);
+            for (uint32_t c = 0; c < model->n[cur].count; c++) {
+                auto nm = model->Name(k[c]);
+                if (model->Live(k[c]) && nm.size() == part.size() && _wcsnicmp(nm.data(), part.data(), part.size()) == 0) { found = k[c]; break; }
+            }
+            if (found == NONE) return cur;
+            cur = found; pos = e;
+        }
+        return cur;
+    }
+    return NONE;
+}
+
+void App::OnModel(Model* nm) {
+    std::wstring selPath = (model && sel != NONE) ? model->Path(sel) : L"";
+    std::vector<std::wstring> expPaths;
+    if (model)
+        for (auto& r : rows) if (expanded[r.node]) expPaths.push_back(model->Path(r.node));
+    if (filesThread.joinable()) filesThread.join();  // it reads the old model
+    StopSearch();
+    doneQuery.clear();
+    model.reset(nm);
+    modelGen++; modelVer++;
+    expanded.assign(model->n.size(), 0);
+    for (auto& p : expPaths) { uint32_t i = FindByPath(p); if (i != NONE) expanded[i] = 1; }
+    for (auto& v : model->vols) if (model->vols.size() == 1 || expPaths.empty()) expanded[v.node] = 1;
+    for (auto& p : deferredDeletes) {
+        uint32_t i = FindByPath(p);
+        if (i != NONE && model->Name(i).size() && _wcsicmp(model->Path(i).c_str(), p.c_str()) == 0) model->Remove(i);
+    }
+    deferredDeletes.clear();
+    sel = FindByPath(selPath);
+    if (sel == NONE && !model->vols.empty()) sel = model->vols[0].node;
+    hover = NONE;
+    BuildRows();
+    allFiles.clear(); fileRows.clear(); allMask.clear();
+    if (leftTab == 1) { BuildAllFiles(); ApplyFilter(); }
+    else PrepareFilesAsync();
+    uint32_t br = BubbleRoot();
+    if (bub.root != br) bub.Reset(br); else bub.packs.clear();
+    sv.Reset(br);  // focus ids belong to the old model
+    if (lt.root != br) lt.Reset(br);
+    sv.arcs.clear(); sv.rects.clear(); sv.hits.clear(); sv.labels.clear();
+    tm.builtVersion = ~0ull;
+    tm.rects.clear(); tm.inst.clear(); tm.root = NONE;          // old indices must never be hit-tested
+    bub.drawn.clear(); bub.labels.clear(); bub.inst.clear();
+    lt.hits.clear(); lt.placed.clear(); lt.labels.clear(); lt.segs.clear(); lt.fruits.clear();
+    city.bombs.clear(); city.debris.clear(); city.sinking.clear(); city.boxes.clear(); city.statics.clear();
+    city.builtVersion = ~0ull; city.staticDirty = true; cityLabelOrder.clear();
+    hiExt = NONE; typeSel = -1;
+    if (firstModelTime == 0) firstModelTime = NowSec() - startTime;
+    if (jobs.empty() && !pendingBuild && allReady == 0) allReady = NowSec() - startTime;
+    if (perfMode && jobs.empty() && !pendingBuild) { RunPerf(); return; }
+    if (uiTest && jobs.empty() && !pendingBuild) { RunUiTest(); return; }
+    if (!promoPath.empty() && jobs.empty() && !pendingBuild) { building = false; RunPromo(); return; }
+    if (!delTestRoot.empty() && jobs.empty() && !pendingBuild) { RunDelTest(); return; }
+    if (!flyPath.empty() && jobs.empty()) {
+        uint32_t f = FindByPath(flyPath);
+        if (f != NONE) { Layout(); if (!bub.fitted) bub.FitAll(rcMap, true); Reveal(f, true); if (view >= 3) { sv.v0 = sv.t0; sv.v1 = sv.t1; sv.vd = sv.td; } }
+        flyPath.clear();
+    }
+    building = false;
+    if (pendingBuild) { pendingBuild = false; RequestBuild(); }
+    SaveSettings();
+    Invalidate();
+}
+
+uint32_t App::BubbleRoot() const {
+    if (!model || model->vols.empty()) return NONE;
+    return model->vols.size() > 1 ? 0 : model->vols[0].node;
+}
+
+uint32_t App::MapRoot() const {
+    if (!model || model->vols.empty()) return NONE;
+    if (sel != NONE) { int v = model->VolumeOf(sel); if (v >= 0) return model->vols[v].node; }
+    return model->vols[0].node;
+}
+
+// ================= tree rows =================
+void App::SortedKids(uint32_t node, std::vector<uint32_t>& out) {
+    out.clear();
+    const Node& n = model->n[node];
+    const uint32_t* k = model->Kids(node);
+    for (uint32_t c = 0; c < n.count; c++) if (model->Live(k[c])) out.push_back(k[c]);
+    if ((sortCol == 3 || sortCol == 1) && sortDesc) return;  // already sorted by allocated size
+    const Model& m = *model;
+    auto key = [&](uint32_t a, uint32_t b) -> bool {
+        const Node &x = m.n[a], &y = m.n[b];
+        switch (sortCol) {
+        case 0: {
+            bool dx = x.flags & NF_DIR, dy = y.flags & NF_DIR;
+            if (dx != dy) return dx;
+            auto na = m.Name(a), nb = m.Name(b);
+            return CompareStringOrdinal(na.data(), (int)na.size(), nb.data(), (int)nb.size(), TRUE) == CSTR_LESS_THAN;
+        }
+        case 2: return x.size < y.size;
+        case 1: case 3: return x.alloc < y.alloc;
+        case 4: return (uint64_t)x.files + x.folders < (uint64_t)y.files + y.folders;
+        case 5: return x.files < y.files;
+        case 6: return x.folders < y.folders;
+        case 7: return x.mtime < y.mtime;
+        default: return x.flags < y.flags;
+        }
+    };
+    if (sortDesc && sortCol != 0) std::stable_sort(out.begin(), out.end(), [&](uint32_t a, uint32_t b) { return key(b, a); });
+    else if (!sortDesc && sortCol == 0) std::stable_sort(out.begin(), out.end(), [&](uint32_t a, uint32_t b) { return key(b, a); });
+    else std::stable_sort(out.begin(), out.end(), key);
+}
+
+void App::AppendRows(uint32_t node, uint16_t depth, std::vector<Row>& out) {
+    out.push_back({node, depth});
+    if (!expanded[node] || !(model->n[node].flags & NF_DIR)) return;
+    std::vector<uint32_t> ks;
+    SortedKids(node, ks);
+    for (uint32_t c : ks) AppendRows(c, depth + 1, out);
+}
+
+void App::BuildRows() {
+    rows.clear();
+    if (!model) return;
+    for (auto& v : model->vols) if (model->Live(v.node)) AppendRows(v.node, 0, rows);
+    treeTop = std::clamp(treeTop, 0, std::max(0, (int)rows.size() - 1));
+}
+
+void App::Toggle(size_t r) {
+    if (r >= rows.size()) return;
+    uint32_t node = rows[r].node;
+    if (!(model->n[node].flags & NF_DIR)) return;
+    uint16_t d = rows[r].depth;
+    if (expanded[node]) {
+        expanded[node] = 0;
+        size_t e = r + 1;
+        while (e < rows.size() && rows[e].depth > d) e++;
+        rows.erase(rows.begin() + r + 1, rows.begin() + e);
+    } else {
+        expanded[node] = 1;
+        std::vector<Row> add;
+        AppendRows(node, d, add);
+        rows.insert(rows.begin() + r + 1, add.begin() + 1, add.end());
+    }
+    Invalidate();
+}
+
+int App::RowOf(uint32_t node) const {
+    for (size_t i = 0; i < rows.size(); i++) if (rows[i].node == node) return (int)i;
+    return -1;
+}
+
+int App::VisibleRows() const {
+    return std::max(1, (int)((rcList.bottom - rcList.top - HdrH()) / RowH()));
+}
+
+void App::EnsureVisible(int r) {
+    int vis = VisibleRows();
+    int& top = leftTab == 0 ? treeTop : fileTop;
+    if (r < top) top = r;
+    else if (r >= top + vis) top = r - vis + 1;
+    if (top < 0) top = 0;
+}
+
+void App::Reveal(uint32_t node, bool fly) {
+    if (!model || node == NONE) return;
+    bool changed = false;
+    for (uint32_t p = model->n[node].parent; p != NONE && p != 0; p = model->n[p].parent) {
+        if (!expanded[p]) { expanded[p] = 1; changed = true; }
+        if (model->n[p].flags & NF_VOLROOT) break;
+    }
+    if (changed) BuildRows();
+    sel = node;
+    if (leftTab == 0) {
+        int r = RowOf(node);
+        if (r >= 0) {
+            int vis = VisibleRows();
+            if (r < treeTop || r >= treeTop + vis) treeTop = std::max(0, r - vis / 3);
+        }
+    }
+    if (fly) FlyMap(node);
+    Invalidate();
+}
+
+void App::SelectRow(int r) {
+    if (leftTab == 0) {
+        if (rows.empty()) return;
+        r = std::clamp(r, 0, (int)rows.size() - 1);
+        sel = rows[r].node;
+        EnsureVisible(r);
+    } else {
+        if (fileRows.empty()) return;
+        r = std::clamp(r, 0, (int)fileRows.size() - 1);
+        fileSel = r; sel = fileRows[r];
+        EnsureVisible(r);
+    }
+    Invalidate();
+}
+
+// ================= files view =================
+// All files, biggest first. Sorting (key, index) pairs keeps the comparisons in cache;
+// 12 million files sort in a fraction of the time of an index-chasing comparator.
+static std::vector<uint32_t> SortedFiles(const Model& m) {
+    struct K { uint64_t alloc, size; uint32_t i; };
+    size_t N = m.n.size();
+    unsigned T = std::max(1u, std::min(32u, std::thread::hardware_concurrency()));
+    std::vector<std::vector<K>> parts(T);
+    size_t per = (N + T - 1) / T;
+    ParallelFor(T, [&](size_t t) {
+        size_t a = std::max<size_t>(1, t * per), e = std::min(N, (t + 1) * per);
+        auto& v = parts[t];
+        v.reserve((e > a ? e - a : 0) * 7 / 8);
+        for (size_t i = a; i < e; i++) {
+            const Node& x = m.n[i];
+            if ((x.flags & (NF_LIVE | NF_DELETED | NF_DIR)) == NF_LIVE && x.parent != NONE && x.ext != NONE) v.push_back({x.alloc, x.size, (uint32_t)i});
+        }
+    }, T);
+    std::vector<K> all;
+    size_t tot = 0; for (auto& p : parts) tot += p.size();
+    all.reserve(tot);
+    for (auto& p : parts) { all.insert(all.end(), p.begin(), p.end()); std::vector<K>().swap(p); }
+    std::sort(std::execution::par_unseq, all.begin(), all.end(), [](const K& a, const K& b) { return a.alloc != b.alloc ? a.alloc > b.alloc : a.size > b.size; });
+    std::vector<uint32_t> out(all.size());
+    for (size_t i = 0; i < all.size(); i++) out[i] = all[i].i;
+    return out;
+}
+
+void App::BuildAllFiles() {
+    StopSearch();
+    allMask.clear();
+    if (filesThread.joinable()) filesThread.join();  // a background sort may already be done or almost done
+    if (!readyFiles.empty() && readyFilesGen == modelGen) { allFiles.swap(readyFiles); readyFiles.clear(); PruneFiles(); return; }
+    allFiles.clear();
+    if (!model) return;
+    allFiles = SortedFiles(*model);
+}
+
+void App::PrepareFilesAsync() {
+    if (filesThread.joinable()) filesThread.join();
+    if (!model || perfMode) return;
+    const Model* m = model.get();
+    uint64_t gen = modelGen;
+    HWND h = hwnd;
+    filesThread = std::thread([this, m, gen, h] {
+        auto v = SortedFiles(*m);
+        BuildMasks(*m, v, pendingMask);  // ready before the first keystroke
+        auto* p = new std::pair<uint64_t, std::vector<uint32_t>>(gen, std::move(v));
+        PostMessageW(h, WM_FILESREADY, 0, (LPARAM)p);
+    });
+}
+
+void App::OnFilesReady(std::pair<uint64_t, std::vector<uint32_t>>* p) {
+    std::unique_ptr<std::pair<uint64_t, std::vector<uint32_t>>> hold(p);
+    if (p->first != modelGen) return;  // a late result of an older model: the newer sort may still run, do not wait for it
+    if (filesThread.joinable()) filesThread.join();
+    if (allFiles.empty()) { StopSearch(); allMask.clear(); allFiles.swap(p->second); if (pendingMask.size() == allFiles.size()) allMask.swap(pendingMask); PruneFiles(); if (filter.empty()) fileRows = allFiles; else ApplyFilter(); Invalidate(); }
+}
+
+void App::StopSearch() {
+    searchGen++;
+    if (searchThread.joinable()) searchThread.join();
+    {
+        std::lock_guard<std::mutex> lk(searchMu);
+        searchRunGen = 0; searchOutGen = 0; searchOut.clear();  // a posted result from before is now void
+    }
+    filterActive = false;
+}
+
+void App::ApplyFilter() {
+    // Runs on a worker and never blocks typing: a new key cancels the running pass. When the new text
+    // only narrows the previous one ("unr" -> "unre"), it searches inside the previous results.
+    StopSearch();
+    fileTop = 0; fileSel = -1;
+    if (!model) return;
+    if (filter.empty()) { fileRows = allFiles; doneQuery.clear(); return; }
+    // narrowing inside the old results pays off only when they are few; otherwise the masked full pass is faster
+    bool inc = !doneQuery.empty() && doneModelGen == modelGen && fileRows.size() * 8 < allFiles.size() && QueryRefines(filter, doneQuery, *model);
+    searchIncremental = inc;
+    if (inc) searchSrc = fileRows; else searchSrc.clear();
+    uint64_t myGen = ++searchGen;
+    searchRunGen = myGen;
+    searchQueryRun = filter;
+    filterActive = true;
+    searchT0 = NowSec();
+    SearchQuery q = ParseQuery(*model, filter);
+    const Model* m = model.get();
+    HWND h = hwnd;
+    searchThread = std::thread([this, q = std::move(q), m, myGen, inc, h] {
+        std::vector<uint32_t> res;
+        const std::vector<uint32_t>& src = inc ? searchSrc : allFiles;
+        if (!inc && allMask.size() != allFiles.size()) BuildMasks(*m, allFiles, allMask);  // once per file list
+        bool ok = RunSearch(*m, src.data(), src.size(), q, searchGen, myGen, res, inc ? nullptr : allMask.data());
+        if (!ok) return;
+        { std::lock_guard<std::mutex> lk(searchMu); searchOut.swap(res); searchOutGen = myGen; }
+        PostMessageW(h, WM_SEARCHDONE, 0, 0);
+    });
+}
+
+void App::ApplyFilterSync() {
+    ApplyFilter();
+    if (searchThread.joinable()) searchThread.join();
+    OnSearchDone();
+}
+
+void App::OnSearchDone() {
+    std::vector<uint32_t> res;
+    {
+        std::lock_guard<std::mutex> lk(searchMu);
+        if (searchOutGen != searchRunGen || searchOutGen == 0) return;
+        res.swap(searchOut);
+        searchOutGen = 0;
+    }
+    if (searchThread.joinable()) searchThread.join();
+    fileRows.swap(res);
+    doneQuery = searchQueryRun;
+    doneModelGen = modelGen;
+    filterActive = false;
+    searchMs = (NowSec() - searchT0) * 1000;
+    fileTop = 0; fileSel = -1;
+    Invalidate();
+}
+
+static std::wstring LongPath(const std::wstring& p) {
+    if (p.size() > 2 && p[0] == L'\\' && p[1] == L'\\') return L"\\\\?\\UNC\\" + p.substr(2);
+    return L"\\\\?\\" + p;
+}
+static bool Gone(const std::wstring& lp) {
+    if (GetFileAttributesW(lp.c_str()) != INVALID_FILE_ATTRIBUTES) return false;
+    DWORD e = GetLastError();
+    return e == ERROR_FILE_NOT_FOUND || e == ERROR_PATH_NOT_FOUND;
+}
+
+// ================= shell actions =================
+void App::ShowInExplorer(uint32_t node) {
+    if (demoMode || testRun || !shotPath.empty() || perfMode) return;  // tests never open windows on the user's desktop
+    std::wstring p = model->Path(node);
+    PIDLIST_ABSOLUTE pidl = nullptr;
+    if (SUCCEEDED(SHParseDisplayName(p.c_str(), nullptr, &pidl, 0, nullptr))) {
+        SHOpenFolderAndSelectItems(pidl, 0, nullptr, 0);
+        CoTaskMemFree(pidl);
+    }
+}
+
+void App::OpenItem(uint32_t node) {
+    if (demoMode || testRun || !shotPath.empty() || perfMode || !model || node == NONE) return;
+    if (model->IsDir(node)) { ShowInExplorer(node); return; }
+    std::wstring p = model->Path(node);
+    std::wstring dir = model->Path(model->n[node].parent);
+    HINSTANCE r = ShellExecuteW(hwnd, nullptr, p.c_str(), nullptr, dir.c_str(), SW_SHOWNORMAL);
+    if ((INT_PTR)r <= 32) { status = T(L"Не удалось открыть: ", L"Could not open: ") + p; Invalidate(); }
+    else { status = T(L"Открыто: ", L"Opened: ") + p; Invalidate(); }
+}
+
+void App::CopyPath(uint32_t node) {
+    std::wstring p = model->Path(node);
+    if (!OpenClipboard(hwnd)) return;
+    EmptyClipboard();
+    HGLOBAL hg = GlobalAlloc(GMEM_MOVEABLE, (p.size() + 1) * 2);
+    if (hg) { memcpy(GlobalLock(hg), p.c_str(), (p.size() + 1) * 2); GlobalUnlock(hg); SetClipboardData(CF_UNICODETEXT, hg); }
+    CloseClipboard();
+    status = T(L"Путь скопирован: ", L"Path copied: ") + p;
+    Invalidate();
+}
+
+void App::Elevate() {
+    wchar_t exe[MAX_PATH]; GetModuleFileNameW(nullptr, exe, MAX_PATH);
+    std::wstring args = L"--scan";
+    if (model) for (auto& v : model->vols) args += L" \"" + (v.root.size() == 3 ? v.root.substr(0, 2) : v.root) + L"\"";
+    if (!model || model->vols.empty()) args += L" C:";
+    SHELLEXECUTEINFOW se{sizeof(se)};
+    se.lpVerb = L"runas"; se.lpFile = exe; se.lpParameters = args.c_str(); se.nShow = SW_SHOWNORMAL;
+    if (ShellExecuteExW(&se)) { SaveSettings(); PostMessageW(hwnd, WM_CLOSE, 0, 0); }
+}
+
+void App::PickFolder() {
+    ComPtr<IFileOpenDialog> dlg;
+    if (FAILED(CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&dlg)))) return;
+    DWORD o; dlg->GetOptions(&o); dlg->SetOptions(o | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM);
+    if (FAILED(dlg->Show(hwnd))) return;
+    ComPtr<IShellItem> it; dlg->GetResult(&it);
+    PWSTR p = nullptr;
+    if (it && SUCCEEDED(it->GetDisplayName(SIGDN_FILESYSPATH, &p))) { StartScan(p); CoTaskMemFree(p); }
+}
+
+static void SetDarkMenus(HWND h) {
+    HMODULE ux = LoadLibraryExW(L"uxtheme.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if (!ux) return;
+    typedef int(WINAPI * SetPreferredAppMode)(int);
+    typedef void(WINAPI * Flush)();
+    typedef bool(WINAPI * AllowWin)(HWND, bool);
+    if (auto f = (SetPreferredAppMode)GetProcAddress(ux, MAKEINTRESOURCEA(135))) f(2);
+    if (auto a = (AllowWin)GetProcAddress(ux, MAKEINTRESOURCEA(133))) a(h, true);
+    if (auto fl = (Flush)GetProcAddress(ux, MAKEINTRESOURCEA(136))) fl();
+}
+
+void App::ContextMenu(uint32_t node, POINT pt) {
+    if (!model || node == NONE || node == 0 || demoMode) return;
+    std::wstring path = model->Path(node);
+    HMENU menu = CreatePopupMenu();
+    if (!model->IsDir(node)) AppendMenuW(menu, MF_STRING, 8, T(L"Открыть\tEnter", L"Open\tEnter"));
+    AppendMenuW(menu, MF_STRING, 1, T(L"Показать в проводнике", L"Show in Explorer"));
+    AppendMenuW(menu, MF_STRING, 2, T(L"Копировать путь\tCtrl+C", L"Copy path\tCtrl+C"));
+    if (model->IsDir(node)) AppendMenuW(menu, MF_STRING, 3, T(L"Пузыри: перейти сюда", L"Bubbles: go here"));
+    AppendMenuW(menu, MF_STRING, 6, T(L"Пересканировать диск\tF5", L"Rescan drive\tF5"));
+    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    if (view == 5) AppendMenuW(menu, MF_STRING, 7, T(L"💣 Взорвать (в корзину)\tB", L"💣 Blow up (to Recycle Bin)\tB"));
+    AppendMenuW(menu, MF_STRING, 4, T(L"Удалить в корзину\tDel", L"Move to Recycle Bin\tDel"));
+    AppendMenuW(menu, MF_STRING, 5, T(L"Удалить навсегда (быстро)\tShift+Del", L"Delete permanently (fast)\tShift+Del"));
+    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    ComPtr<IContextMenu> cm;
+    PIDLIST_ABSOLUTE pidl = nullptr;
+    bool shell = false;
+    if (!(model->n[node].flags & NF_VOLROOT) && SUCCEEDED(SHParseDisplayName(path.c_str(), nullptr, &pidl, 0, nullptr))) {
+        ComPtr<IShellFolder> parent; PCUITEMID_CHILD child;
+        if (SUCCEEDED(SHBindToParent(pidl, IID_PPV_ARGS(&parent), &child)) &&
+            SUCCEEDED(parent->GetUIObjectOf(hwnd, 1, &child, IID_IContextMenu, nullptr, (void**)cm.GetAddressOf()))) {
+            HMENU sub = CreatePopupMenu();
+            if (SUCCEEDED(cm->QueryContextMenu(sub, 0, 100, 0x7FFF, CMF_NORMAL))) {
+                AppendMenuW(menu, MF_POPUP, (UINT_PTR)sub, T(L"Меню проводника", L"Explorer menu"));
+                shell = true;
+            }
+            cm->QueryInterface(IID_PPV_ARGS(&cm2));
+            cm->QueryInterface(IID_PPV_ARGS(&cm3));
+        }
+    }
+    uint64_t genBefore = modelGen;
+    UINT cmd = TrackPopupMenuEx(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, hwnd, nullptr);
+    if (cmd >= 100 && shell) {
+        wchar_t verb[64] = {};
+        cm->GetCommandString(cmd - 100, GCS_VERBW, nullptr, (LPSTR)verb, 64);
+        if (_wcsicmp(verb, L"delete") == 0) cmd = (GetKeyState(VK_SHIFT) & 0x8000) ? 5 : 4;
+        else {
+            CMINVOKECOMMANDINFOEX ci{sizeof(ci)};
+            ci.fMask = CMIC_MASK_UNICODE | CMIC_MASK_PTINVOKE;
+            ci.hwnd = hwnd; ci.lpVerb = MAKEINTRESOURCEA(cmd - 100); ci.lpVerbW = MAKEINTRESOURCEW(cmd - 100);
+            ci.nShow = SW_SHOWNORMAL; ci.ptInvoke = pt;
+            cm->InvokeCommand((CMINVOKECOMMANDINFO*)&ci);
+            cmd = 0;
+        }
+    }
+    if (cm2) { cm2->Release(); cm2 = nullptr; }
+    if (cm3) { cm3->Release(); cm3 = nullptr; }
+    if (pidl) CoTaskMemFree(pidl);
+    DestroyMenu(menu);
+    if (modelGen != genBefore) {  // the index was rebuilt while the menu was open
+        node = FindByPath(path);
+        if (node == NONE || _wcsicmp(model->Path(node).c_str(), path.c_str()) != 0) return;
+    }
+    switch (cmd) {
+    case 1: ShowInExplorer(node); break;
+    case 2: CopyPath(node); break;
+    case 3: if (view != 1) { view = 1; Layout(); } bub.FlyTo(*model, node, rcMap); Invalidate(); break;
+    case 4: Delete(node, false); break;
+    case 5: Delete(node, true); break;
+    case 6: { int v = model->VolumeOf(node); if (v >= 0) StartScan(model->vols[v].root); } break;
+    case 7: BombDelete(node); break;
+    case 8: OpenItem(node); break;
+    }
+}
+
+void App::Delete(uint32_t node, bool permanent) {
+    if (demoMode) { status = T(L"Демо-режим: удаление выключено", L"Demo mode: delete is disabled"); Invalidate(); return; }
+    if (building) { status = T(L"Подождите секунду: идёт сборка индекса", L"One moment: the index is being built"); Invalidate(); return; }
+    if (!model || node == NONE || node == 0 || (model->n[node].flags & (NF_VOLROOT | NF_PENDING))) return;
+    for (uint32_t p = node; p != NONE && p != 0; p = model->n[p].parent)
+        if (!model->Live(p) || (model->n[p].flags & NF_PENDING)) { status = T(L"Эта папка уже удаляется", L"This folder is already being deleted"); Invalidate(); return; }
+    std::wstring path = model->Path(node);
+    const Node& n = model->n[node];
+    wchar_t msg[1024];
+    if (n.flags & NF_DIR)
+        _snwprintf_s(msg, _TRUNCATE, T(L"%s\n\n%s · %s файлов · %s папок\n\n%s", L"%s\n\n%s · %s files · %s folders\n\n%s"), path.c_str(), FormatSize(n.alloc).c_str(), FormatCount(n.files).c_str(),
+                   FormatCount(n.folders).c_str(), permanent ? T(L"Удалить НАВСЕГДА, без корзины?", L"Delete PERMANENTLY, bypassing the Recycle Bin?") : T(L"Переместить в корзину?", L"Move to the Recycle Bin?"));
+    else
+        _snwprintf_s(msg, _TRUNCATE, L"%s\n\n%s\n\n%s", path.c_str(), FormatSize(n.alloc).c_str(), permanent ? T(L"Удалить НАВСЕГДА, без корзины?", L"Delete PERMANENTLY, bypassing the Recycle Bin?") : T(L"Переместить в корзину?", L"Move to the Recycle Bin?"));
+    bool autoYes = testRun && !delTestRoot.empty() && _wcsnicmp(path.c_str(), delTestRoot.c_str(), delTestRoot.size()) == 0;
+    if (!autoYes && MessageBoxW(hwnd, msg, T(L"WarpTree: удаление", L"WarpTree: delete"), MB_YESNO | (permanent ? MB_ICONWARNING | MB_DEFBUTTON2 : MB_ICONQUESTION)) != IDYES) return;
+    if (building) { status = T(L"Индекс обновился, повторите удаление", L"The index was refreshed, delete again"); Invalidate(); return; }
+    {
+        uint32_t again = FindByPath(path);
+        if (again == NONE || _wcsicmp(model->Path(again).c_str(), path.c_str()) != 0) { status = T(L"Объект уже исчез из индекса", L"This item is already gone from the index"); Invalidate(); return; }
+        node = again;
+    }
+    StopSearch();
+    if (filesThread.joinable()) filesThread.join();
+    model->n[node].flags |= NF_PENDING;
+    deleteStarted = true;
+    pendingDeletes++;
+    modelVer++;
+    auto* res = new DelResult{modelGen, permanent, node, false};
+    res->path = path;
+    HWND h = hwnd;
+    if (!permanent) {
+        std::thread([res, h] {
+            double t0 = NowSec();
+            CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+            ComPtr<IFileOperation> op;
+            if (SUCCEEDED(CoCreateInstance(CLSID_FileOperation, nullptr, CLSCTX_ALL, IID_PPV_ARGS(&op)))) {
+                op->SetOwnerWindow(h);
+                op->SetOperationFlags(FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_WANTNUKEWARNING | FOFX_RECYCLEONDELETE);
+                ComPtr<IShellItem> it;
+                if (SUCCEEDED(SHCreateItemFromParsingName(res->path.c_str(), nullptr, IID_PPV_ARGS(&it)))) {
+                    op->DeleteItem(it.Get(), nullptr);
+                    op->PerformOperations();
+                }
+            }
+            op.Reset();
+            CoUninitialize();
+            res->ok = Gone(LongPath(res->path));
+            res->seconds = NowSec() - t0;
+            PostMessageW(h, WM_DELDONE, 0, (LPARAM)res);
+        }).detach();
+        Invalidate();
+        return;
+    }
+    // Permanent: we already know every file under the node from the index, so delete them in parallel.
+    struct Item { uint32_t node; uint16_t depth; std::wstring path; };
+    std::vector<Item> files, dirs;
+    std::vector<std::pair<uint32_t, uint16_t>> st{{node, 0}};
+    std::vector<std::wstring> paths;  // parallel to stack items
+    std::vector<std::wstring> pst{LongPath(path)};
+    while (!st.empty()) {
+        auto [c, d] = st.back(); st.pop_back();
+        std::wstring p = std::move(pst.back()); pst.pop_back();
+        if (!model->Live(c)) continue;
+        if (model->n[c].flags & NF_DIR) {
+            if (!(model->n[c].flags & NF_REPARSE)) {
+                const uint32_t* k = model->Kids(c);
+                for (uint32_t j = 0; j < model->n[c].count; j++) {
+                    if (!model->Live(k[j])) continue;
+                    auto nm = model->Name(k[j]);
+                    st.push_back({k[j], (uint16_t)(d + 1)});
+                    std::wstring cp = p; cp += L'\\'; cp.append(nm.data(), nm.size());
+                    pst.push_back(std::move(cp));
+                }
+            }
+            dirs.push_back({c, d, std::move(p)});
+        } else files.push_back({c, d, std::move(p)});
+    }
+    std::thread([res, h, files = std::move(files), dirs = std::move(dirs)]() mutable {
+        double t0 = NowSec();
+        std::vector<uint8_t> okF(files.size(), 0), okD(dirs.size(), 0);
+        ParallelFor(files.size(), [&](size_t i) {
+            const wchar_t* p = files[i].path.c_str();
+            if (DeleteFileW(p)) { okF[i] = 1; return; }
+            DWORD a = GetFileAttributesW(p);
+            if (a != INVALID_FILE_ATTRIBUTES && (a & FILE_ATTRIBUTE_READONLY)) {
+                SetFileAttributesW(p, a & ~FILE_ATTRIBUTE_READONLY);
+                if (DeleteFileW(p)) okF[i] = 1;
+            } else if (a == INVALID_FILE_ATTRIBUTES && (GetLastError() == ERROR_FILE_NOT_FOUND || GetLastError() == ERROR_PATH_NOT_FOUND)) okF[i] = 1;
+        }, 16);
+        // directories deepest first, one depth level at a time
+        std::vector<size_t> order(dirs.size());
+        for (size_t i = 0; i < order.size(); i++) order[i] = i;
+        std::sort(order.begin(), order.end(), [&](size_t a, size_t b) { return dirs[a].depth > dirs[b].depth; });
+        size_t s = 0;
+        while (s < order.size()) {
+            size_t e = s; uint16_t d = dirs[order[s]].depth;
+            while (e < order.size() && dirs[order[e]].depth == d) e++;
+            ParallelFor(e - s, [&](size_t q) {
+                size_t i = order[s + q];
+                const wchar_t* p = dirs[i].path.c_str();
+                if (RemoveDirectoryW(p)) { okD[i] = 1; return; }
+                DWORD a = GetFileAttributesW(p);
+                if (a == INVALID_FILE_ATTRIBUTES) { DWORD e = GetLastError(); if (e == ERROR_FILE_NOT_FOUND || e == ERROR_PATH_NOT_FOUND) okD[i] = 1; return; }
+                if (a & FILE_ATTRIBUTE_READONLY) { SetFileAttributesW(p, a & ~FILE_ATTRIBUTE_READONLY); if (RemoveDirectoryW(p)) okD[i] = 1; }
+            }, 16);
+            s = e;
+        }
+        for (size_t i = 0; i < files.size(); i++) { if (okF[i]) res->removedFiles.push_back(files[i].node); else res->failed++; }
+        for (size_t q = 0; q < order.size(); q++) { size_t i = order[q]; if (okD[i]) res->removedDirs.push_back(dirs[i].node); else res->failed++; }
+        res->ok = res->failed == 0;
+        res->seconds = NowSec() - t0;
+        PostMessageW(h, WM_DELDONE, 0, (LPARAM)res);
+    }).detach();
+    Invalidate();
+}
+
+void App::PruneFiles() {
+    if (!model) return;
+    StopSearch();
+    fileRows.erase(std::remove_if(fileRows.begin(), fileRows.end(), [&](uint32_t i) { return !model->Live(i); }), fileRows.end());
+    if (allMask.size() == allFiles.size()) {
+        size_t w = 0;
+        for (size_t r = 0; r < allFiles.size(); r++) if (model->Live(allFiles[r])) { allFiles[w] = allFiles[r]; allMask[w] = allMask[r]; w++; }
+        allFiles.resize(w); allMask.resize(w);
+    } else {
+        allFiles.erase(std::remove_if(allFiles.begin(), allFiles.end(), [&](uint32_t i) { return !model->Live(i); }), allFiles.end());
+        allMask.clear();
+    }
+}
+
+void App::CityKeys() {
+    city.keyX = city.keyY = city.keyTurn = city.keyUp = 0;
+    if (filterFocus || GetForegroundWindow() != hwnd || testRun || perfMode || !shotPath.empty()) return;
+    auto dn = [](int k) { return (GetAsyncKeyState(k) & 0x8000) != 0; };
+    if (GetKeyState(VK_CONTROL) & 0x8000) return;
+    double boost = dn(VK_SHIFT) ? 3.0 : 1.0;
+    city.keyY = ((dn('W') ? 1 : 0) - (dn('S') ? 1 : 0)) * boost;
+    city.keyX = ((dn('D') ? 1 : 0) - (dn('A') ? 1 : 0)) * boost;
+    city.keyTurn = (dn('E') ? 1 : 0) - (dn('Q') ? 1 : 0);
+    city.keyUp = (dn('R') ? 1 : 0) - (dn('F') ? 1 : 0);
+}
+
+void App::BombDelete(uint32_t node) {
+    if (!model || node == NONE) return;
+    std::wstring path = model->Path(node);
+    deleteStarted = false;
+    Delete(node, false);  // same confirmation as Del; the bomb only falls once the user said yes
+    if (!deleteStarted || !model) return;
+    uint32_t again = FindByPath(path);
+    int box = again != NONE ? city.ExactBox(again) : -1;  // its own building only, never the whole folder terrace
+    if (box >= 0 && !(city.boxes[box].b.flags & 64)) { city.DropBomb(box); Invalidate(); }
+}
+
+void App::OnDeleteDone(DelResult* r) {
+    StopSearch();
+    if (filesThread.joinable()) filesThread.join();
+    std::unique_ptr<DelResult> hold(r);
+    if (pendingDeletes) pendingDeletes--;
+    if (!model) return;
+    if (r->modelGen != modelGen && !building) {
+        uint32_t i = FindByPath(r->path);
+        if (i != NONE && _wcsicmp(model->Path(i).c_str(), r->path.c_str()) == 0) {
+            model->n[i].flags &= ~NF_PENDING;
+            if (Gone(LongPath(r->path))) model->Remove(i);
+        }
+        status = r->ok ? T(L"Удалено: ", L"Deleted: ") + r->path : T(L"Удалено не всё, нажмите F5: ", L"Not everything was deleted, press F5: ") + r->path;
+        modelVer++; bub.packs.clear(); BuildRows(); PruneFiles();
+        Invalidate();
+        return;
+    }
+    if (building) {
+        // the builder is reading the model: remember what disappeared and apply it to the new model
+        if (!r->permanent) { if (r->ok) deferredDeletes.push_back(r->path); }
+        else {
+            for (uint32_t f : r->removedFiles) deferredDeletes.push_back(model->Path(f));
+            for (uint32_t d : r->removedDirs) deferredDeletes.push_back(model->Path(d));
+        }
+        status = T(L"Удалено: ", L"Deleted: ") + r->path;
+        Invalidate();
+        return;
+    }
+    wchar_t b[512];
+    if (!r->permanent) {
+        model->n[r->node].flags &= ~NF_PENDING;
+        if (r->ok) {
+            uint64_t a = model->n[r->node].alloc;
+            model->Remove(r->node);
+            _snwprintf_s(b, _TRUNCATE, T(L"В корзину: %s (%s) за %.2f с", L"Recycled: %s (%s) in %.2f s"), r->path.c_str(), FormatSize(a).c_str(), r->seconds);
+        } else _snwprintf_s(b, _TRUNCATE, T(L"Не удалено: %s", L"Not deleted: %s"), r->path.c_str());
+    } else {
+        uint64_t a = model->n[r->node].alloc;
+        model->n[r->node].flags &= ~NF_PENDING;
+        for (uint32_t f : r->removedFiles) model->Remove(f, false);
+        for (uint32_t d : r->removedDirs) model->Remove(d, false);
+        model->Reposition(r->node);  // one re-sort for the whole batch
+        _snwprintf_s(b, _TRUNCATE, T(L"Удалено навсегда: %s, %s объектов, %s за %.2f с%s", L"Deleted permanently: %s, %s items, %s in %.2f s%s"), r->path.c_str(), FormatCount(r->removedFiles.size() + r->removedDirs.size()).c_str(),
+                   FormatSize(a - model->n[r->node].alloc * (model->Live(r->node) ? 1 : 0)).c_str(), r->seconds,
+                   r->failed ? (T(L", не удалось: ", L", failed: ") + std::to_wstring(r->failed)).c_str() : L"");
+    }
+    status = b;
+    modelVer++;
+    bub.packs.clear();
+    while (sel != NONE && sel != 0 && !model->Live(sel)) sel = model->n[sel].parent;
+    BuildRows();
+    PruneFiles();
+    Invalidate();
+}
+
+// ================= type names =================
+std::wstring App::TypeName(const std::wstring& ext) {
+    std::lock_guard<std::mutex> lk(typeMu);
+    auto it = typeNames.find(ext);
+    if (it != typeNames.end()) return it->second;
+    if (typeAsked.insert(ext).second) { typeQueue.push_back(ext); typeCv.notify_one(); }
+    return L"";
+}
+
+void App::TypeWorker() {
+    CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    for (;;) {
+        std::wstring ext;
+        {
+            std::unique_lock<std::mutex> lk(typeMu);
+            typeCv.wait(lk, [&] { return quitting || !typeQueue.empty(); });
+            if (quitting) break;
+            ext = typeQueue.front(); typeQueue.pop_front();
+        }
+        std::wstring q = L"." + ext;
+        std::wstring name;
+        wchar_t buf[256]; DWORD cch = 256;
+        if (!ext.empty() && SUCCEEDED(AssocQueryStringW(ASSOCF_INIT_IGNOREUNKNOWN | ASSOCF_NOTRUNCATE, ASSOCSTR_FRIENDLYDOCNAME, q.c_str(), nullptr, buf, &cch))) name = buf;
+        if (name.empty() && !ext.empty()) { std::wstring up = ext; CharUpperBuffW(up.data(), (DWORD)up.size()); name = T(L"Файл ", L"File ") + up; }
+        if (ext.empty()) name = T(L"(без расширения)", L"(no extension)");
+        {
+            std::lock_guard<std::mutex> lk(typeMu);
+            typeNames[ext] = name;
+        }
+        PostMessageW(hwnd, WM_TYPENAME, 0, 0);
+    }
+    CoUninitialize();
+}
+
+// ================= layout =================
+void App::Layout() {
+    float W = (float)g.width, H = (float)g.height;
+    float tb = std::round(46 * S), sb = std::round(24 * S);
+    rcTool = RC(0, 0, W, tb);
+    rcStatus = RC(0, H - sb, W, H);
+    float top = tb, bot = H - sb;
+    float tabs = std::round(30 * S);
+    if (view == 0) {
+        float sy = std::round(top + (bot - top) * splitY);
+        float sx = std::round(W * splitX);
+        rcLeft = RC(0, top, sx, sy);
+        rcTypes = RC(sx + 4 * S, top, W, sy);
+        rcMap = RC(0, sy + 4 * S, W, bot);
+    } else if (Side()) {
+        float sx = std::round(W * bubSplit);
+        rcLeft = RC(0, top, sx, bot);
+        rcTypes = RC(0, 0, 0, 0);
+        rcMap = RC(sx + 4 * S, top, W, bot);
+    } else {
+        rcLeft = RC(0, 0, 0, 0);
+        rcTypes = RC(0, 0, 0, 0);
+        rcMap = RC(0, top, W, bot);
+    }
+    rcTabs = RC(rcLeft.left, rcLeft.top, rcLeft.right, rcLeft.top + tabs);
+    rcList = RC(rcLeft.left, rcLeft.top + tabs, rcLeft.right, rcLeft.bottom);
+    if (leftTab == 1) {
+        rcFilter = RC(rcList.left + 6 * S, rcList.top + 4 * S, rcList.right - 6 * S, rcList.top + 28 * S);
+        rcList.top += 32 * S;
+    } else rcFilter = RC(0, 0, 0, 0);
+}
+
+// ================= drawing =================
+void App::Text(const std::wstring_view& s, D2D1_RECT_F r, IDWriteTextFormat* f, uint32_t col, float a) {
+    if (s.empty() || r.right - r.left < 2) return;
+    IDWriteTextLayout* l = tc.Get(g.dw(), f, s.data(), (UINT32)s.size(), r.right - r.left, r.bottom - r.top);
+    if (l) g.dc()->DrawTextLayout(D2D1::Point2F(r.left, r.top), l, g.Brush(col, a), D2D1_DRAW_TEXT_OPTIONS_CLIP);
+}
+
+static std::wstring FmtDate(uint32_t t) {
+    if (!t) return L"";
+    uint64_t ft = (uint64_t)t * 10000000ull + 116444736000000000ull;
+    FILETIME f{(DWORD)ft, (DWORD)(ft >> 32)}, lf;
+    FileTimeToLocalFileTime(&f, &lf);
+    SYSTEMTIME st; FileTimeToSystemTime(&lf, &st);
+    wchar_t b[40]; _snwprintf_s(b, _TRUNCATE, L"%02d.%02d.%04d %02d:%02d", st.wDay, st.wMonth, st.wYear, st.wHour, st.wMinute);
+    return b;
+}
+
+void App::DrawToolbar() {
+    auto* dc = g.dc();
+    dc->FillRectangle(rcTool, g.Brush(C_PANEL));
+    dc->FillRectangle(RC(0, rcTool.bottom - 1, rcTool.right, rcTool.bottom), g.Brush(C_LINE));
+    float x = 10 * S, y0 = 7 * S, y1 = rcTool.bottom - 7 * S;
+    // logo
+    Text(L"WarpTree", RC(x, y0, x + 90 * S, y1), fBig.Get(), C_TEXT);
+    x += 92 * S;
+    auto button = [&](const std::wstring& label, int id, bool active, float w, uint32_t accent = C_ACC) {
+        D2D1_RECT_F r = RC(x, y0, x + w, y1);
+        bool hot = In(r, mx, my);
+        D2D1_ROUNDED_RECT rr{r, 5 * S, 5 * S};
+        dc->FillRoundedRectangle(rr, g.Brush(active ? accent : (hot ? 0x343942 : 0x2A2E35), active ? 0.9f : 1.f));
+        Text(label, RC(r.left + 4 * S, r.top, r.right - 4 * S, r.bottom), fC.Get(), active ? 0xFFFFFF : C_TEXT);
+        btns.push_back({r, id});
+        x += w + 6 * S;
+    };
+    // drive chips
+    for (size_t i = 0; i < drives.size(); i++) {
+        auto& d = drives[i];
+        float w = 118 * S;
+        D2D1_RECT_F r = RC(x, y0, x + w, y1);
+        bool hot = In(r, mx, my);
+        bool scanned = false, scanning = false;
+        if (model) for (auto& v : model->vols) if (v.root.size() == 3 && towupper(v.root[0]) == d.letter) scanned = true;
+        uint64_t prog = 0;
+        for (auto& j : jobs) if (j->target.size() == 3 && towupper(j->target[0]) == d.letter) { scanning = true; prog = j->prog; }
+        bool selDrive = false;
+        if (model && sel != NONE) { int v = model->VolumeOf(sel); if (v >= 0 && model->vols[v].root.size() == 3 && towupper(model->vols[v].root[0]) == d.letter) selDrive = true; }
+        D2D1_ROUNDED_RECT rr{r, 5 * S, 5 * S};
+        dc->FillRoundedRectangle(rr, g.Brush(hot ? 0x343942 : 0x2A2E35));
+        if (selDrive) dc->DrawRoundedRectangle(rr, g.Brush(C_ACC), 1.5f * S);
+        double used = d.total ? 1.0 - (double)d.freeBytes / d.total : 0;
+        D2D1_RECT_F bar = RC(r.left + 6 * S, r.bottom - 7 * S, r.right - 6 * S, r.bottom - 4 * S);
+        dc->FillRectangle(bar, g.Brush(0x41464F));
+        uint32_t bc = used > 0.95 ? 0xE04848 : (used > 0.85 ? C_WARN : C_ACC);
+        dc->FillRectangle(RC(bar.left, bar.top, bar.left + (float)((bar.right - bar.left) * used), bar.bottom), g.Brush(bc));
+        wchar_t lab[96];
+        if (scanning) _snwprintf_s(lab, _TRUNCATE, L"%c:  %s…", d.letter, FormatCount(prog).c_str());
+        else _snwprintf_s(lab, _TRUNCATE, T(L"%c:  %s своб.", L"%c:  %s free"), d.letter, FormatSize(d.freeBytes).c_str());
+        Text(lab, RC(r.left + 7 * S, r.top + 1 * S, r.right - 4 * S, r.bottom - 7 * S), scanned ? fB.Get() : fL.Get(), scanning ? C_WARN : (scanned ? C_TEXT : C_DIM));
+        btns.push_back({r, B_DRIVE + (int)i});
+        x += w + 6 * S;
+    }
+    x += 6 * S;
+    button(T(L"Все диски", L"All drives"), B_SCAN_ALL, false, 84 * S);
+    button(T(L"Папка…", L"Folder…"), B_FOLDER, false, 70 * S);
+    button(T(L"Обновить", L"Refresh"), B_RESCAN, false, 76 * S);
+    // view tabs on the right
+    float vw = 92 * S;
+    float rx = rcTool.right - 10 * S - vw * 7 - 36 * S;
+    if (!elevated) rx -= 170 * S;
+    rx -= 52 * S;
+    float save = x;
+    x = rx;
+    button(g_en ? L"EN" : L"RU", B_LANG, false, 46 * S);
+    if (!elevated) button(T(L"⚡ Ускорить (MFT)", L"⚡ Boost (MFT)"), B_ELEVATE, true, 164 * S, 0xB07A10);
+    button(T(L"Классика", L"Classic"), B_VIEW0, view == 0, vw);
+    button(T(L"Пузыри", L"Bubbles"), B_VIEW1, view == 1, vw);
+    button(T(L"Плитки", L"Tiles"), B_VIEW2, view == 2, vw);
+    button(T(L"Солнце", L"Sunburst"), B_VIEW3, view == 3, vw);
+    button(T(L"Пламя", L"Flame"), B_VIEW4, view == 4, vw);
+    button(T(L"Город 3D", L"3D City"), B_VIEW5, view == 5, vw);
+    button(T(L"L-дерево", L"L-Tree"), B_VIEW6, view == 6, vw);
+    (void)save;
+}
+
+void App::DrawTabs() {
+    auto* dc = g.dc();
+    dc->FillRectangle(rcTabs, g.Brush(C_PANEL));
+    float x = rcTabs.left + 6 * S;
+    const wchar_t* names[2] = {T(L"Дерево", L"Tree"), T(L"Файлы", L"Files")};
+    for (int i = 0; i < 2; i++) {
+        D2D1_RECT_F r = RC(x, rcTabs.top + 4 * S, x + 86 * S, rcTabs.bottom);
+        bool act = leftTab == i;
+        if (act) dc->FillRectangle(r, g.Brush(C_HDR));
+        Text(names[i], r, fC.Get(), act ? C_TEXT : C_DIM);
+        if (act) dc->FillRectangle(RC(r.left, r.bottom - 2 * S, r.right, r.bottom), g.Brush(C_ACC));
+        btns.push_back({r, B_TAB_TREE + i});
+        x += 90 * S;
+    }
+    if (leftTab == 1) {
+        wchar_t b[128];
+        if (filterActive) _snwprintf_s(b, _TRUNCATE, T(L"%s файлов, ищу…", L"%s files, searching…"), FormatCount(fileRows.size()).c_str());
+        else if (!filter.empty()) _snwprintf_s(b, _TRUNCATE, T(L"%s файлов · %.1f мс%s", L"%s files · %.1f ms%s"), FormatCount(fileRows.size()).c_str(), searchMs, searchIncremental ? T(L" (уточнение)", L" (narrowed)") : L"");
+        else _snwprintf_s(b, _TRUNCATE, T(L"%s файлов", L"%s files"), FormatCount(fileRows.size()).c_str());
+        Text(b, RC(x + 10 * S, rcTabs.top, rcTabs.right - 8 * S, rcTabs.bottom), fR.Get(), C_DIM);
+    } else if (model && !model->vols.empty()) {
+        wchar_t b[128]; _snwprintf_s(b, _TRUNCATE, T(L"%s объектов в индексе", L"%s items indexed"), FormatCount(model->liveNodes - 1).c_str());
+        Text(b, RC(x + 10 * S, rcTabs.top, rcTabs.right - 8 * S, rcTabs.bottom), fR.Get(), C_DIM);
+    }
+}
+
+void App::DrawScrollbar(D2D1_RECT_F a, int total, int top, int vis, int id) {
+    if (total <= vis) return;
+    float w = 9 * S;
+    D2D1_RECT_F tr = RC(a.right - w, a.top, a.right, a.bottom);
+    g.dc()->FillRectangle(tr, g.Brush(0x1A1C20));
+    float h = tr.bottom - tr.top;
+    float th = std::max(24 * S, h * vis / total);
+    float ty = tr.top + (h - th) * top / std::max(1, total - vis);
+    D2D1_ROUNDED_RECT rr{RC(tr.left + 2 * S, ty, tr.right - 2 * S, ty + th), 3 * S, 3 * S};
+    g.dc()->FillRoundedRectangle(rr, g.Brush(drag == id ? 0x6A717C : 0x4A505A));
+}
+
+static void Attrs(uint16_t f, wchar_t* b) {
+    int k = 0;
+    if (f & NF_READONLY) b[k++] = L'R';
+    if (f & NF_HIDDEN) b[k++] = L'H';
+    if (f & NF_SYSTEM) b[k++] = L'S';
+    if (f & NF_COMPRESSED) b[k++] = L'C';
+    if (f & NF_SPARSE) b[k++] = L'P';
+    if (f & NF_REPARSE) b[k++] = L'L';
+    b[k] = 0;
+}
+
+void App::DrawTree(D2D1_RECT_F a) {
+    auto* dc = g.dc();
+    dc->FillRectangle(a, g.Brush(C_PANEL));
+    float rh = RowH(), hh = HdrH();
+    const wchar_t* hdr[9] = {T(L"Папка", L"Folder"), T(L"% от родителя", L"% of parent"), T(L"Размер", L"Size"), T(L"На диске", L"Allocated"), T(L"Объектов", L"Items"), T(L"Файлов", L"Files"), T(L"Папок", L"Folders"), T(L"Изменён", L"Modified"), T(L"Атриб.", L"Attr.")};
+    dc->PushAxisAlignedClip(a, D2D1_ANTIALIAS_MODE_ALIASED);
+    dc->FillRectangle(RC(a.left, a.top, a.right, a.top + hh), g.Brush(C_HDR));
+    float x = a.left;
+    float cx[10];
+    for (int c = 0; c < 9; c++) {
+        cx[c] = x;
+        float w = colW[c] * S;
+        D2D1_RECT_F r = RC(x + 6 * S, a.top, x + w - 6 * S, a.top + hh);
+        std::wstring h = hdr[c];
+        if (c == sortCol) h += sortDesc ? L" ▾" : L" ▴";
+        Text(h, r, c == 0 ? fB.Get() : fB.Get(), c == sortCol ? C_TEXT : C_DIM);
+        dc->FillRectangle(RC(x + w - 1, a.top + 4 * S, x + w, a.top + hh - 4 * S), g.Brush(C_LINE));
+        x += w;
+    }
+    cx[9] = x;
+    if (!model) {
+        Text(jobs.empty() ? T(L"Выберите диск сверху", L"Pick a drive above") : T(L"Индексирую…", L"Indexing…"), RC(a.left + 16 * S, a.top + hh + 10 * S, a.right, a.top + hh + 40 * S), fL.Get(), C_DIM);
+        dc->PopAxisAlignedClip();
+        return;
+    }
+    int vis = VisibleRows() + 1;
+    treeTop = std::clamp(treeTop, 0, std::max(0, (int)rows.size() - VisibleRows()));
+    const Model& m = *model;
+    wchar_t b[64];
+    for (int r = 0; r < vis && treeTop + r < (int)rows.size(); r++) {
+        const Row& row = rows[treeTop + r];
+        const Node& n = m.n[row.node];
+        float y = a.top + hh + r * rh;
+        D2D1_RECT_F rr = RC(a.left, y, a.right, y + rh);
+        bool isSel = row.node == sel;
+        if (isSel) dc->FillRectangle(rr, g.Brush(C_SEL));
+        else if ((treeTop + r) & 1) dc->FillRectangle(rr, g.Brush(C_ALT));
+        bool pend = n.flags & NF_PENDING;
+        uint32_t tcol = pend ? 0x5A6068 : C_TEXT;
+        bool dir = n.flags & NF_DIR;
+        float ix = cx[0] + 6 * S + row.depth * 16 * S;
+        // expander
+        if (dir && n.count > 0) {
+            float ex = ix + 5 * S, ey = y + rh / 2;
+            bool open = expanded[row.node];
+            ID2D1PathGeometry* geo = open ? triOpen.Get() : triClosed.Get();
+            if (geo) {
+                dc->SetTransform(D2D1::Matrix3x2F::Translation(ex, ey));
+                dc->FillGeometry(geo, g.Brush(C_DIM));
+                dc->SetTransform(D2D1::Matrix3x2F::Identity());
+            }
+        }
+        ix += 14 * S;
+        // icon
+        if (dir) {
+            uint32_t fc = (n.flags & NF_VOLROOT) ? 0x9AA4B0 : C_FOLDER;
+            dc->FillRectangle(RC(ix, y + rh * 0.30f, ix + 5 * S, y + rh * 0.38f), g.Brush(fc));
+            dc->FillRectangle(RC(ix, y + rh * 0.36f, ix + 13 * S, y + rh * 0.74f), g.Brush(fc));
+        } else {
+            uint32_t ec = n.ext < m.exts.size() ? m.exts[n.ext].color : 0x808080;
+            dc->FillRectangle(RC(ix + 2 * S, y + rh * 0.24f, ix + 11 * S, y + rh * 0.78f), g.Brush(ec));
+        }
+        ix += 18 * S;
+        std::wstring_view name = m.Name(row.node);
+        std::wstring nameS;
+        if (n.flags & NF_VOLROOT) {
+            int v = m.VolumeOf(row.node);
+            nameS = std::wstring(name);
+            if (v >= 0 && !m.vols[v].label.empty()) nameS += L"  " + m.vols[v].label;
+            name = nameS;
+        }
+        Text(name, RC(ix, y, cx[1] - 4 * S, y + rh), (n.flags & NF_VOLROOT) ? fB.Get() : fL.Get(), tcol);
+        // percent of parent
+        uint32_t par = n.parent;
+        double pct = 100;
+        if (par != NONE && par != 0 && m.n[par].alloc) pct = 100.0 * n.alloc / m.n[par].alloc;
+        else if (n.flags & NF_VOLROOT) { int v = m.VolumeOf(row.node); if (v >= 0 && m.vols[v].total) pct = 100.0 * n.alloc / m.vols[v].total; }
+        D2D1_RECT_F pr = RC(cx[1] + 4 * S, y + 3 * S, cx[2] - 4 * S, y + rh - 3 * S);
+        dc->FillRectangle(pr, g.Brush(0x2C3036));
+        dc->FillRectangle(RC(pr.left, pr.top, pr.left + (float)((pr.right - pr.left) * std::min(1.0, pct / 100)), pr.bottom), g.Brush(C_BAR, isSel ? 1.f : 0.85f));
+        _snwprintf_s(b, _TRUNCATE, L"%.1f %%", pct);
+        Text(b, RC(pr.left + 2 * S, y, pr.right - 3 * S, y + rh), fR.Get(), 0xFFFFFF, 0.9f);
+        Text(FormatSize(n.size), RC(cx[2], y, cx[3] - 6 * S, y + rh), fR.Get(), tcol);
+        Text(FormatSize(n.alloc), RC(cx[3], y, cx[4] - 6 * S, y + rh), fR.Get(), tcol);
+        if (dir) {
+            Text(FormatCount((uint64_t)n.files + n.folders), RC(cx[4], y, cx[5] - 6 * S, y + rh), fR.Get(), tcol);
+            Text(FormatCount(n.files), RC(cx[5], y, cx[6] - 6 * S, y + rh), fR.Get(), tcol);
+            Text(FormatCount(n.folders), RC(cx[6], y, cx[7] - 6 * S, y + rh), fR.Get(), tcol);
+        }
+        Text(FmtDate(n.mtime), RC(cx[7] + 6 * S, y, cx[8] - 4 * S, y + rh), fL.Get(), C_DIM);
+        wchar_t at[8]; Attrs(n.flags, at);
+        Text(at, RC(cx[8] + 6 * S, y, cx[9] - 4 * S, y + rh), fL.Get(), C_DIM);
+    }
+    dc->PopAxisAlignedClip();
+    DrawScrollbar(RC(a.left, a.top + hh, a.right, a.bottom), (int)rows.size(), treeTop, VisibleRows(), 4);
+}
+
+void App::DrawFiles(D2D1_RECT_F a) {
+    auto* dc = g.dc();
+    dc->FillRectangle(RC(a.left, rcTabs.bottom, a.right, a.bottom), g.Brush(C_PANEL));
+    // filter box
+    D2D1_ROUNDED_RECT fr{rcFilter, 4 * S, 4 * S};
+    dc->FillRoundedRectangle(fr, g.Brush(0x15171A));
+    dc->DrawRoundedRectangle(fr, g.Brush(filterFocus ? C_ACC : C_LINE), 1.f * S);
+    D2D1_RECT_F ft = RC(rcFilter.left + 8 * S, rcFilter.top, rcFilter.right - 8 * S, rcFilter.bottom);
+    if (filter.empty() && !filterFocus) Text(T(L"Поиск по имени, или *.mp4 для типа  (Ctrl+F)", L"Search by name, or *.mp4 for a type  (Ctrl+F)"), ft, fL.Get(), 0x5C636D);
+    else {
+        std::wstring t = filter;
+        if (filterFocus && ((GetTickCount() / 530) & 1) == 0) t += L"▏";
+        Text(t, ft, fL.Get(), C_TEXT);
+    }
+    float rh = RowH(), hh = HdrH();
+    dc->PushAxisAlignedClip(a, D2D1_ANTIALIAS_MODE_ALIASED);
+    dc->FillRectangle(RC(a.left, a.top, a.right, a.top + hh), g.Brush(C_HDR));
+    float W = a.right - a.left;
+    float c0 = a.left, c1 = a.left + W * 0.34f, c2 = a.right - 300 * S, c3 = a.right - 210 * S, c4 = a.right - 130 * S;
+    if (c2 < c1 + 80 * S) c2 = c1 + 80 * S;
+    Text(T(L"Имя", L"Name"), RC(c0 + 8 * S, a.top, c1, a.top + hh), fB.Get(), C_DIM);
+    Text(T(L"Папка", L"Folder"), RC(c1 + 6 * S, a.top, c2, a.top + hh), fB.Get(), C_DIM);
+    Text(T(L"Размер", L"Size"), RC(c2, a.top, c3 - 6 * S, a.top + hh), fR.Get(), C_DIM);
+    Text(T(L"На диске", L"Allocated"), RC(c3, a.top, c4 - 6 * S, a.top + hh), fR.Get(), C_DIM);
+    Text(T(L"Изменён", L"Modified"), RC(c4 + 6 * S, a.top, a.right, a.top + hh), fB.Get(), C_DIM);
+    if (model) {
+        int vis = VisibleRows() + 1;
+        fileTop = std::clamp(fileTop, 0, std::max(0, (int)fileRows.size() - VisibleRows()));
+        const Model& m = *model;
+        for (int r = 0; r < vis && fileTop + r < (int)fileRows.size(); r++) {
+            uint32_t i = fileRows[fileTop + r];
+            const Node& n = m.n[i];
+            float y = a.top + hh + r * rh;
+            D2D1_RECT_F rr = RC(a.left, y, a.right, y + rh);
+            if (i == sel) dc->FillRectangle(rr, g.Brush(C_SEL));
+            else if ((fileTop + r) & 1) dc->FillRectangle(rr, g.Brush(C_ALT));
+            uint32_t ec = n.ext < m.exts.size() ? m.exts[n.ext].color : 0x808080;
+            dc->FillRectangle(RC(c0 + 8 * S, y + rh * 0.24f, c0 + 17 * S, y + rh * 0.78f), g.Brush(ec));
+            uint32_t tcol = (n.flags & NF_PENDING) ? 0x5A6068 : C_TEXT;
+            Text(m.Name(i), RC(c0 + 24 * S, y, c1 - 4 * S, y + rh), fL.Get(), tcol);
+            Text(m.Path(n.parent), RC(c1 + 6 * S, y, c2 - 4 * S, y + rh), fL.Get(), C_DIM);
+            Text(FormatSize(n.size), RC(c2, y, c3 - 6 * S, y + rh), fR.Get(), tcol);
+            Text(FormatSize(n.alloc), RC(c3, y, c4 - 6 * S, y + rh), fR.Get(), tcol);
+            Text(FmtDate(n.mtime), RC(c4 + 6 * S, y, a.right - 10 * S, y + rh), fL.Get(), C_DIM);
+        }
+    }
+    dc->PopAxisAlignedClip();
+    DrawScrollbar(RC(a.left, a.top + hh, a.right, a.bottom), (int)fileRows.size(), fileTop, VisibleRows(), 7);
+}
+
+void App::DrawTypes(D2D1_RECT_F a) {
+    auto* dc = g.dc();
+    dc->FillRectangle(a, g.Brush(C_PANEL));
+    float rh = RowH(), hh = HdrH();
+    dc->PushAxisAlignedClip(a, D2D1_ANTIALIAS_MODE_ALIASED);
+    dc->FillRectangle(RC(a.left, a.top, a.right, a.top + hh), g.Brush(C_HDR));
+    float W = a.right - a.left;
+    float c0 = a.left, c1 = a.left + 96 * S, c5 = a.right - 70 * S, c4 = c5 - 84 * S, c3 = c4 - 84 * S, c2 = c3 - 64 * S;
+    if (c2 < c1 + 60 * S) c2 = c1 + 60 * S;
+    (void)W;
+    Text(T(L"Расширение", L"Extension"), RC(c0 + 8 * S, a.top, c1, a.top + hh), fB.Get(), C_DIM);
+    Text(T(L"Тип файла", L"File type"), RC(c1 + 4 * S, a.top, c2, a.top + hh), fB.Get(), C_DIM);
+    Text(L"%", RC(c2, a.top, c3 - 6 * S, a.top + hh), fR.Get(), C_DIM);
+    Text(T(L"Размер", L"Size"), RC(c3, a.top, c4 - 6 * S, a.top + hh), fR.Get(), C_DIM);
+    Text(T(L"На диске", L"Allocated"), RC(c4, a.top, c5 - 6 * S, a.top + hh), fR.Get(), C_DIM);
+    Text(T(L"Файлов", L"Files"), RC(c5, a.top, a.right - 10 * S, a.top + hh), fR.Get(), C_DIM);
+    if (model) {
+        const Model& m = *model;
+        uint64_t tot = 0;
+        for (auto& v : m.vols) tot += m.n[v.node].alloc;
+        int vis = (int)((a.bottom - a.top - hh) / rh) + 1;
+        typeTop = std::clamp(typeTop, 0, std::max(0, (int)m.exts.size() - (vis - 1)));
+        wchar_t b[64];
+        for (int r = 0; r < vis && typeTop + r < (int)m.exts.size(); r++) {
+            int e = typeTop + r;
+            const ExtInfo& x = m.exts[e];
+            float y = a.top + hh + r * rh;
+            D2D1_RECT_F rr = RC(a.left, y, a.right, y + rh);
+            if (e == typeSel) dc->FillRectangle(rr, g.Brush(C_SEL));
+            else if (e & 1) dc->FillRectangle(rr, g.Brush(C_ALT));
+            dc->FillRectangle(RC(c0 + 8 * S, y + 4 * S, c0 + 20 * S, y + rh - 4 * S), g.Brush(x.color));
+            std::wstring en = x.name.empty() ? T(L"(нет)", L"(none)") : L"." + x.name;
+            Text(en, RC(c0 + 26 * S, y, c1, y + rh), fL.Get(), C_TEXT);
+            Text(TypeName(x.name), RC(c1 + 4 * S, y, c2 - 4 * S, y + rh), fL.Get(), C_DIM);
+            double pct = tot ? 100.0 * x.alloc / tot : 0;
+            _snwprintf_s(b, _TRUNCATE, L"%.1f %%", pct);
+            Text(b, RC(c2, y, c3 - 6 * S, y + rh), fR.Get(), C_TEXT);
+            Text(FormatSize(x.size), RC(c3, y, c4 - 6 * S, y + rh), fR.Get(), C_TEXT);
+            Text(FormatSize(x.alloc), RC(c4, y, c5 - 6 * S, y + rh), fR.Get(), C_TEXT);
+            Text(FormatCount(x.files), RC(c5, y, a.right - 10 * S, y + rh), fR.Get(), C_TEXT);
+        }
+        dc->PopAxisAlignedClip();
+        DrawScrollbar(RC(a.left, a.top + hh, a.right, a.bottom), (int)m.exts.size(), typeTop, vis - 1, 6);
+        return;
+    }
+    dc->PopAxisAlignedClip();
+}
+
+void App::DrawMap() {
+    auto* dc = g.dc();
+    if (!model || model->vols.empty()) return;
+    const Model& m = *model;
+    if (view == 1) {
+        // labels
+        int drawnLabels = 0;
+        std::vector<D2D1_RECT_F> placed;
+        for (auto& L : bub.labels) {
+            if (drawnLabels > 260) break;
+            const Node& n = m.n[L.node];
+            float r = L.r;
+            int fi = r > 260 ? 3 : (r > 120 ? 2 : (r > 55 ? 1 : 0));
+            float fh = (11 + fi * 3.5f) * S;
+            std::wstring_view nm = m.Name(L.node);
+            float w = std::max(40 * S, std::floor(std::min(r * 1.7f, 420 * S) / (20 * S)) * 20 * S);  // bucketed: text layouts stay cached while zooming
+            float cy = L.dir ? (r > 70 * S ? L.y - r + 20 * S + fh : L.y) : L.y;
+            if (L.dir && r > 70 * S) cy = L.y - r * 0.80f;
+            D2D1_RECT_F tr = RC(L.x - w / 2, cy - fh, L.x + w / 2, cy + fh * 0.2f);
+            if (tr.bottom < rcMap.top || tr.top > rcMap.bottom || tr.right < rcMap.left || tr.left > rcMap.right) continue;
+            if (r < 24 * S && !L.dir) continue;
+            // drop labels that would overlap a bigger one already placed
+            float tw = std::min(w, (float)std::max<size_t>(nm.size(), r > 42 * S ? 8 : 0) * fh * 0.58f + 6 * S);
+            D2D1_RECT_F box = RC(L.x - tw / 2, tr.top + fh * 0.25f, L.x + tw / 2, tr.bottom + (r > 42 * S ? fh * 0.9f : 0));
+            bool clash = false;
+            for (auto& p : placed) if (box.left < p.right && box.right > p.left && box.top < p.bottom && box.bottom > p.top) { clash = true; break; }
+            if (clash) continue;
+            placed.push_back(box);
+            // shadow + text
+            D2D1_RECT_F sh = tr; sh.left += 1; sh.top += 1; sh.right += 1; sh.bottom += 1;
+            Text(nm, sh, fLab[fi].Get(), 0x000000, 0.75f);
+            Text(nm, tr, fLab[fi].Get(), L.dir ? 0xF2F5F8 : 0xFFFFFF);
+            if (r > 42 * S) {
+                D2D1_RECT_F sr = RC(tr.left, tr.bottom, tr.right, tr.bottom + fh * 1.0f);
+                std::wstring sz = FormatSize(n.alloc);
+                D2D1_RECT_F ss = sr; ss.left += 1; ss.top += 1; ss.right += 1; ss.bottom += 1;
+                Text(sz, ss, fLabR[fi].Get(), 0x000000, 0.7f);
+                Text(sz, sr, fLabR[fi].Get(), 0xD8DEE6);
+            }
+            drawnLabels++;
+        }
+        // breadcrumb / hint
+        D2D1_RECT_F hint = RC(rcMap.left + 10 * S, rcMap.top + 8 * S, rcMap.right - 10 * S, rcMap.top + 28 * S);
+        std::wstring crumb = bub.focus != NONE && bub.focus != 0 ? m.Path(bub.focus) : T(L"Этот компьютер", L"This PC");
+        Text(crumb, hint, fB.Get(), C_TEXT, 0.9f);
+        Text(T(L"колесо: зум · тащить: двигать · двойной клик: внутрь · Backspace: наверх · Esc: всё", L"wheel: zoom · drag: move · double-click: dive in · Backspace: up · Esc: all"), RC(rcMap.left + 10 * S, rcMap.bottom - 24 * S, rcMap.right - 10 * S, rcMap.bottom - 4 * S), fSmall.Get(), C_DIM, 0.8f);
+        return;
+    }
+    if (view == 5) { DrawCityLabels(); return; }
+    if (view == 6) {
+        const Model& m = *model;
+        std::vector<D2D1_RECT_F> placed;
+        int cnt = 0;
+        for (auto& L : lt.labels) {
+            if (cnt >= 160) break;
+            std::wstring nm(m.Name(L.node));
+            std::wstring full = L.fruit ? nm : nm + L"  " + FormatSize(m.n[L.node].alloc);
+            float w = std::min(300 * S, std::max((float)full.size(), 6.f) * 6.6f * S + 12 * S);
+            D2D1_RECT_F box = L.fruit ? RC(L.x - w / 2, L.y - 9 * S, L.x + w / 2, L.y + 9 * S) : RC(L.x + 6 * S, L.y - 9 * S, L.x + 6 * S + w, L.y + 9 * S);
+            bool clash = false;
+            for (auto& p : placed) if (box.left < p.right && box.right > p.left && box.top < p.bottom && box.bottom > p.top) { clash = true; break; }
+            if (clash) continue;
+            placed.push_back(box); cnt++;
+            if (!L.fruit) {
+                D2D1_ROUNDED_RECT rr{box, 4 * S, 4 * S};
+                g.dc()->FillRoundedRectangle(rr, g.Brush(0x0A0C10, 0.55f));
+                Text(full, RC(box.left + 4 * S, box.top, box.right - 3 * S, box.bottom), fSmall.Get(), 0xE8F0D8);
+            } else {
+                D2D1_RECT_F sh = box; sh.left += 1; sh.top += 1; sh.right += 1; sh.bottom += 1;
+                Text(nm, sh, fLab[0].Get(), 0x000000, 0.8f);
+                Text(nm, box, fLab[0].Get(), 0xFFFFFF);
+            }
+        }
+        Text(T(L"ветки: папки (толщина по размеру) · плоды: файлы, цвет по типу · колесо: зум · тащить: двигать · двойной клик: подлететь · Esc: всё", L"branches: folders (thickness = size) · fruit: files, colour = type · wheel: zoom · drag: move · double-click: fly to · Esc: all"),
+             RC(rcMap.left + 10 * S, rcMap.bottom - 24 * S, rcMap.right - 10 * S, rcMap.bottom - 4 * S), fSmall.Get(), C_DIM, 0.85f);
+        return;
+    }
+    if (view >= 3) { DrawSliceLabels(); return; }
+    DrawTreemapLabels();
+    // treemap overlays: selection and hover outlines
+    auto outline = [&](uint32_t node, uint32_t col, float w) {
+        int ri = tm.Find(m, node);
+        if (ri < 0) return;
+        const TmRect& r = tm.rects[ri];
+        D2D1_RECT_F rr = RC(r.x0 + w / 2, r.y0 + w / 2, r.x1 - w / 2, r.y1 - w / 2);
+        dc->DrawRectangle(rr, g.Brush(0x000000, 0.8f), w + 2);
+        dc->DrawRectangle(rr, g.Brush(col), w);
+    };
+    dc->PushAxisAlignedClip(rcMap, D2D1_ANTIALIAS_MODE_ALIASED);
+    if (hover != NONE && hover != sel) outline(hover, 0xFFF4C0, 1.f * S);
+    if (sel != NONE) outline(sel, 0xFFFFFF, 2.f * S);
+    dc->PopAxisAlignedClip();
+}
+
+void App::DrawTreemapLabels() {
+    // Names on the treemap: biggest blocks first, a dark band behind folder names, nothing that overlaps.
+    if (!model || tm.rects.empty()) return;
+    auto* dc = g.dc();
+    const Model& m = *model;
+    struct C { int i; float area; };
+    std::vector<C> cand;
+    float minW = 64 * S, minH = 17 * S;
+    for (int i = 1; i < (int)tm.rects.size(); i++) {
+        const TmRect& r = tm.rects[i];
+        float w = r.x1 - r.x0, h = r.y1 - r.y0;
+        if (w >= minW && h >= minH) cand.push_back({i, w * h});
+    }
+    std::sort(cand.begin(), cand.end(), [](const C& a, const C& b) { return a.area > b.area; });
+    std::vector<D2D1_RECT_F> placed;
+    dc->PushAxisAlignedClip(rcMap, D2D1_ANTIALIAS_MODE_ALIASED);
+    int count = 0;
+    for (auto& c : cand) {
+        if (count >= 320) break;
+        const TmRect& r = tm.rects[c.i];
+        const Node& n = m.n[r.node];
+        bool dir = n.flags & NF_DIR;
+        float w = r.x1 - r.x0, h = r.y1 - r.y0;
+        std::wstring_view nm = m.Name(r.node);
+        std::wstring txt(nm);
+        txt += L"  " + FormatSize(n.alloc);
+        float band = std::round(16 * S);
+        D2D1_RECT_F box;
+        if (dir) box = RC(r.x0 + 1, r.y0 + 1, r.x1 - 1, r.y0 + 1 + band);
+        else {
+            if (h < 30 * S) box = RC(r.x0 + 1, r.y0 + (h - band) / 2, r.x1 - 1, r.y0 + (h + band) / 2);
+            else box = RC(r.x0 + 1, r.y0 + h / 2 - band, r.x1 - 1, r.y0 + h / 2 + band);
+        }
+        float tw = std::min(box.right - box.left, (float)txt.size() * 6.6f * S + 10 * S);
+        D2D1_RECT_F tight = dir ? RC(box.left, box.top, box.left + tw, box.bottom) : RC(r.x0 + (w - tw) / 2, box.top, r.x0 + (w + tw) / 2, box.bottom);
+        bool clash = false;
+        for (auto& p : placed) if (tight.left < p.right && tight.right > p.left && tight.top < p.bottom && tight.bottom > p.top) { clash = true; break; }
+        if (clash) continue;
+        placed.push_back(tight);
+        count++;
+        if (dir) {
+            dc->FillRectangle(tight, g.Brush(0x000000, 0.55f));
+            Text(txt, RC(tight.left + 4 * S, tight.top, tight.right - 2 * S, tight.bottom), fSmall.Get(), 0xF0F2F5);
+        } else if (h < 30 * S) {
+            D2D1_RECT_F sh = tight; sh.left += 1; sh.top += 1; sh.right += 1; sh.bottom += 1;
+            Text(txt, sh, fLab[0].Get(), 0x000000, 0.8f);
+            Text(txt, tight, fLab[0].Get(), 0xFFFFFF);
+        } else {
+            D2D1_RECT_F t1 = RC(tight.left, tight.top, tight.right, tight.top + band), t2 = RC(tight.left, tight.top + band, tight.right, tight.bottom);
+            std::wstring sz = FormatSize(n.alloc);
+            for (int k = 0; k < 2; k++) {
+                float o = k == 0 ? 1.f : 0.f; uint32_t cc = k == 0 ? 0x000000 : 0xFFFFFF; float al = k == 0 ? 0.8f : 1.f;
+                Text(nm, RC(t1.left + o, t1.top + o, t1.right + o, t1.bottom + o), fLab[1].Get(), cc, al);
+                Text(sz, RC(t2.left + o, t2.top + o, t2.right + o, t2.bottom + o), fLabR[1].Get(), k == 0 ? 0x000000 : 0xE0E6EE, al);
+            }
+        }
+    }
+    dc->PopAxisAlignedClip();
+}
+
+void App::DrawCityLabels() {
+    if (!model) return;
+    auto* dc = g.dc();
+    const Model& m = *model;
+    if (city.flash > 0) dc->FillRectangle(rcMap, g.Brush(0xFFE0A0, (float)(city.flash * 0.22)));
+    dc->PushAxisAlignedClip(rcMap, D2D1_ANTIALIAS_MODE_ALIASED);
+    std::vector<D2D1_RECT_F> placed;
+    int count = 0;
+    for (int bi : cityLabelOrder) {
+        if (count >= 140) break;
+        if (bi >= (int)city.boxes.size()) continue;
+        const BoxInst& b = city.boxes[bi].b;
+        uint32_t node = city.boxes[bi].node;
+        if (!m.Live(node)) continue;
+        float ax, ay, bx, by, cx, cy;
+        double zc = b.z1;
+        if (!city.Project((b.x0 + b.x1) / 2.0, (b.y0 + b.y1) / 2.0, zc, cx, cy)) continue;
+        if (!city.Project(b.x0, b.y0, zc, ax, ay) || !city.Project(b.x1, b.y1, zc, bx, by)) continue;
+        float span = std::hypot(bx - ax, by - ay) * 0.7f;
+        bool dir = (b.flags & 64) != 0;
+        if (span < (dir ? 90 : 70) * S) continue;
+        if (!In(rcMap, cx, cy)) continue;
+        std::wstring nm(m.Name(node));
+        std::wstring sz = FormatSize(m.n[node].alloc);
+        float tw = std::min(span, std::max((float)nm.size(), 8.f) * 7.2f * S + 12 * S);
+        float ly = dir ? std::min(ay, by) : cy;  // terraces: label at their far edge, buildings on the roof
+        D2D1_RECT_F box = RC(cx - tw / 2, ly - 30 * S, cx + tw / 2, ly);
+        bool clash = false;
+        for (auto& p : placed) if (box.left < p.right && box.right > p.left && box.top < p.bottom && box.bottom > p.top) { clash = true; break; }
+        if (clash) continue;
+        placed.push_back(box);
+        count++;
+        D2D1_ROUNDED_RECT rr{box, 4 * S, 4 * S};
+        dc->FillRoundedRectangle(rr, g.Brush(0x0A0C10, 0.62f));
+        Text(nm, RC(box.left + 4 * S, box.top + 1 * S, box.right - 4 * S, box.top + 16 * S), fLab[0].Get(), dir ? 0xCFE3FF : 0xFFFFFF);
+        Text(sz, RC(box.left + 4 * S, box.top + 15 * S, box.right - 4 * S, box.bottom - 1 * S), fLabR[0].Get(), 0xC8D0DA);
+    }
+    std::wstring crumb = sel != NONE ? m.Path(sel) : L"";
+    Text(crumb, RC(rcMap.left + 10 * S, rcMap.top + 6 * S, rcMap.right - 10 * S, rcMap.top + 28 * S), fB.Get(), C_TEXT, 0.9f);
+    Text(T(L"тащить: вращать вокруг точки под курсором · правая/средняя кнопка: двигать · колесо: зум в точку · WASD/QE/RF: полёт · двойной клик: подлететь · B: 💣 · Esc: обзор", L"drag: orbit around the point under the cursor · right/middle button: pan · wheel: zoom to the point · WASD/QE/RF: fly · double-click: fly to · B: 💣 · Esc: overview"),
+         RC(rcMap.left + 10 * S, rcMap.bottom - 24 * S, rcMap.right - 10 * S, rcMap.bottom - 4 * S), fSmall.Get(), C_DIM, 0.85f);
+    dc->PopAxisAlignedClip();
+}
+
+void App::DrawSliceLabels() {
+    if (!model) return;
+    auto* dc = g.dc();
+    const Model& m = *model;
+    dc->PushAxisAlignedClip(rcMap, D2D1_ANTIALIAS_MODE_ALIASED);
+    int count = 0;
+    if (sv.flame) {
+        for (auto& L : sv.labels) {
+            if (count++ > 500) break;
+            float w = L.c - L.a;
+            std::wstring txt(m.Name(L.node));
+            if (w > 110 * S) txt += L"  " + FormatSize(m.n[L.node].alloc);
+            Text(txt, RC(L.a + 4 * S, L.b, L.c - 3 * S, L.d), fSmall.Get(), 0x1A1008);
+        }
+        // selection outline
+        for (auto& h : sv.hits) if (h.node == sel) { dc->DrawRectangle(RC(h.a + 0.5f, h.b + 0.5f, h.c - 0.5f, h.d - 0.5f), g.Brush(0xFFFFFF), 2 * S); break; }
+        for (auto& h : sv.hits) if (h.node == hover && hover != sel) { dc->DrawRectangle(RC(h.a + 0.5f, h.b + 0.5f, h.c - 0.5f, h.d - 0.5f), g.Brush(0xFFF4C0), 1 * S); break; }
+        std::wstring crumb = sv.focus != NONE && sv.focus != 0 ? m.Path(sv.focus) : T(L"Этот компьютер", L"This PC");
+        Text(crumb, RC(rcMap.left + 10 * S, rcMap.top + 6 * S, rcMap.right - 10 * S, rcMap.top + 28 * S), fB.Get(), C_TEXT, 0.9f);
+        Text(T(L"клик: раскрыть папку · клик по верхней полосе: наверх · колесо: зум · тащить: двигать · Esc: всё", L"click: open folder · click the top bar: up · wheel: zoom · drag: move · Esc: all"),
+             RC(rcMap.left + 10 * S, rcMap.bottom - 24 * S, rcMap.right - 10 * S, rcMap.bottom - 4 * S), fSmall.Get(), C_DIM, 0.8f);
+    } else {
+        for (auto& L : sv.labels) {
+            if (count++ > 260) break;
+            const Node& n = m.n[L.node];
+            if (L.a < 1) {  // centre disc: focus name and size
+                float r = L.b;
+                std::wstring nm(L.node == 0 ? std::wstring_view(T(L"Этот компьютер", L"This PC")) : m.Name(L.node));
+                Text(nm, RC(sv.cx - r * 0.9f, sv.cy - 22 * S, sv.cx + r * 0.9f, sv.cy), fLab[2].Get(), 0xFFFFFF);
+                Text(FormatSize(n.alloc), RC(sv.cx - r * 0.9f, sv.cy, sv.cx + r * 0.9f, sv.cy + 20 * S), fLabR[2].Get(), 0xD8DEE6);
+                continue;
+            }
+            float mid = (L.c + L.d) / 2;  // screen angle, 0 at top, clockwise
+            float r0 = L.a, r1 = L.b;
+            float arc = (L.d - L.c) * (r0 + r1) / 2;
+            bool radial = arc < (r1 - r0) * 1.4f;  // thin wedge: text along the radius
+            float deg = mid * 57.29578f;
+            if (radial) {
+                bool left = mid > 3.14159265f;
+                float rot = left ? deg + 90 : deg - 90;
+                dc->SetTransform(D2D1::Matrix3x2F::Rotation(rot, D2D1::Point2F(sv.cx, sv.cy)));
+                float hgt = std::floor(std::min(arc, 18 * S) / (2 * S)) * 2 * S;
+                D2D1_RECT_F tr = left ? RC(sv.cx - r1 + 4 * S, sv.cy - hgt / 2, sv.cx - r0 - 3 * S, sv.cy + hgt / 2)
+                                      : RC(sv.cx + r0 + 4 * S, sv.cy - hgt / 2, sv.cx + r1 - 3 * S, sv.cy + hgt / 2);
+                if (hgt >= 9 * S) Text(m.Name(L.node), tr, fSmall.Get(), 0xFFFFFF, 0.95f);
+            } else {
+                // wide segment: text across it, kept upright
+                float rm = (r0 + r1) / 2;
+                float rot = (mid > 1.5707963f && mid < 4.712389f) ? deg + 180 : deg;
+                dc->SetTransform(D2D1::Matrix3x2F::Rotation(rot, D2D1::Point2F(sv.cx, sv.cy)));
+                bool flip = mid > 1.5707963f && mid < 4.712389f;
+                float y = flip ? sv.cy + rm : sv.cy - rm;
+                float w = std::floor(std::min(arc * 0.9f, 260 * S) / (16 * S)) * 16 * S;
+                if (w < 24 * S) { dc->SetTransform(D2D1::Matrix3x2F::Identity()); continue; }
+                std::wstring txt(m.Name(L.node));
+                if (r1 - r0 > 30 * S) {
+                    Text(txt, RC(sv.cx - w / 2, y - 16 * S, sv.cx + w / 2, y + 1 * S), fLab[0].Get(), 0xFFFFFF);
+                    Text(FormatSize(n.alloc), RC(sv.cx - w / 2, y, sv.cx + w / 2, y + 14 * S), fLabR[0].Get(), 0xE6EAF0);
+                } else Text(txt, RC(sv.cx - w / 2, y - 9 * S, sv.cx + w / 2, y + 9 * S), fSmall.Get(), 0xFFFFFF);
+            }
+            dc->SetTransform(D2D1::Matrix3x2F::Identity());
+        }
+        Text(T(L"клик: внутрь · клик в центр или Backspace: наверх · колесо: вглубь / наружу · Esc: всё", L"click: dive in · click the centre or Backspace: up · wheel: in / out · Esc: all"),
+             RC(rcMap.left + 10 * S, rcMap.bottom - 24 * S, rcMap.right - 10 * S, rcMap.bottom - 4 * S), fSmall.Get(), C_DIM, 0.8f);
+    }
+    dc->PopAxisAlignedClip();
+}
+
+void App::DrawStatus() {
+    auto* dc = g.dc();
+    dc->FillRectangle(rcStatus, g.Brush(C_PANEL));
+    dc->FillRectangle(RC(0, rcStatus.top, rcStatus.right, rcStatus.top + 1), g.Brush(C_LINE));
+    std::wstring left;
+    uint32_t show = hover != NONE ? hover : sel;
+    if (model && show != NONE && show < model->n.size()) {
+        const Node& n = model->n[show];
+        left = model->Path(show) + L"   ·   " + FormatSize(n.alloc);
+        if (n.flags & NF_DIR) left += L"   ·   " + FormatCount(n.files) + T(L" файлов", L" files");
+    }
+    if (!status.empty() && hover == NONE) left = status;
+    std::wstring right = lastStat;
+    if (!jobs.empty()) {
+        right.clear();
+        for (auto& j : jobs) {
+            wchar_t b[128];
+            _snwprintf_s(b, _TRUNCATE, T(L"%s %s объектов %.1f с   ", L"%s %s items %.1f s   "), j->target.c_str(), FormatCount(j->prog).c_str(), NowSec() - j->t0);
+            right += b;
+        }
+    } else if (building) right = T(L"Собираю дерево…", L"Building the tree…");
+    if (pendingDeletes) right = T(L"Удаляю… ", L"Deleting… ") + right;
+    float rw = std::min(560 * S, (rcStatus.right - rcStatus.left) * 0.45f);
+    Text(left, RC(10 * S, rcStatus.top, rcStatus.right - rw - 10 * S, rcStatus.bottom), fL.Get(), C_TEXT);
+    Text(right, RC(rcStatus.right - rw, rcStatus.top, rcStatus.right - 10 * S, rcStatus.bottom), fR.Get(), C_DIM);
+}
+
+void App::Render() {
+    double now = NowSec();
+    struct RenderTimer { App* a; double t0; ~RenderTimer() { a->renderMs = (NowSec() - t0) * 1000; } } timer{this, now};
+    double dt = fixedDt > 0 ? fixedDt : (lastFrame ? std::min(0.1, now - lastFrame) : 1 / 60.0);
+    lastFrame = now;
+    Layout();
+    btns.clear();
+    g.BeginFrame(C_BG);
+    // maps (GPU)
+    animating = false;
+    g.GpuTimerBegin();
+    if (model && !model->vols.empty() && rcMap.right > rcMap.left + 4) {
+        if (view == 1) {
+            if (!bub.fitted) bub.FitAll(rcMap, true);
+            animating = bub.Animate(dt);
+            { double w0 = NowSec(); bub.Frame(*model, rcMap, hover, sel, hiExt); segWalk = (NowSec() - w0) * 1000; }
+            g.DrawCircles(bub.inst.data(), bub.inst.size(), rcMap, hiExt);
+            if (bub.needMore) animating = true;
+        } else if (view == 6) {
+            if (!lt.fitted) lt.FitAll(rcMap, true);
+            animating = lt.Animate(dt);
+            { double w0 = NowSec(); lt.Frame(*model, rcMap, hover, sel, S); segWalk = (NowSec() - w0) * 1000; }
+            g.DrawSegs(lt.segs.data(), lt.segs.size(), rcMap);
+            g.DrawCircles(lt.fruits.data(), lt.fruits.size(), rcMap, hiExt);
+        } else if (view == 5) {
+            uint32_t root = MapRoot();
+            bool effects = !city.bombs.empty() || !city.debris.empty();
+            if ((city.builtVersion != modelVer || city.root != root) && !effects) {
+                bool first = city.root != root;
+                city.Build(*model, root);
+                city.builtVersion = modelVer;
+                if (first) { city.ResetCamera(); city.yaw = city.gyaw; city.pitch = city.gpitch; city.dist = city.gdist; city.tx = city.gtx; city.ty = city.gty; city.tz = city.gtz; }
+                cityLabelOrder.clear();
+                for (int i = 0; i < (int)city.boxes.size(); i++) cityLabelOrder.push_back(i);
+                auto area = [&](int i) { const BoxInst& b = city.boxes[i].b; return (b.x1 - b.x0) * (b.y1 - b.y0); };
+                std::sort(cityLabelOrder.begin(), cityLabelOrder.end(), [&](int a, int b) { return area(a) > area(b); });
+                if (cityLabelOrder.size() > 4000) cityLabelOrder.resize(4000);
+            }
+            if (bombShot && !bombDone && !city.boxes.empty() && jobs.empty() && !building) {
+                // test: drop a bomb on the building in the middle and freeze the frame just after the blast
+                int p = city.Pick((rcMap.left + rcMap.right) / 2, (rcMap.top + rcMap.bottom) / 2);
+                if (p < 0 || (city.boxes[p].b.flags & 64)) {  // aim at the biggest building, not a terrace
+                    float best = -1;
+                    for (int q = 0; q < (int)city.boxes.size(); q++) { const BoxInst& b = city.boxes[q].b; float ar = (b.x1 - b.x0) * (b.y1 - b.y0); if (!(b.flags & 64) && ar > best) { best = ar; p = q; } }
+                    city.FlyTo(*model, city.boxes[p].node); city.yaw = city.gyaw; city.pitch = city.gpitch; city.dist = city.gdist; city.tx = city.gtx; city.ty = city.gty; city.tz = city.gtz;
+                    city.Frame(rcMap, hover, sel);
+                }
+                city.DropBomb(p);
+                for (int f = 0; f < 600 && !city.bombs.empty(); f++) city.Animate(1 / 120.0);
+                for (int f = 0; f < 20; f++) city.Animate(1 / 120.0);
+                bombDone = true;
+            }
+            CityKeys();
+            animating = city.Animate(bombShot ? 0 : dt);
+            if (bombShot && bombDone) animating = false;
+            { double w0 = NowSec(); city.Frame(rcMap, hover, sel); segWalk = (NowSec() - w0) * 1000; }
+            if (city.staticDirty) { g.SetStaticBoxes(city.statics.data(), city.statics.size()); city.staticDirty = false; }
+            for (auto& u : city.updates) g.UpdateStaticBox(u.first, u.second);
+            g.DrawCity(rcMap, city.viewProj, city.eye, (float)city.dist * 1.2f, (float)city.dist * 5.5f, C_BG, city.selIdx, city.hoverIdx,
+                       city.drawList.data(), city.drawList.size());
+        } else if (view >= 3) {
+            sv.flame = view == 4;
+            animating = sv.Animate(dt);
+            { double w0 = NowSec(); sv.Frame(*model, rcMap, hover, sel, S); segWalk = (NowSec() - w0) * 1000; }
+            if (sv.flame) g.DrawRects(sv.rects.data(), sv.rects.size(), rcMap, NONE, 0);
+            else g.DrawArcs(sv.arcs.data(), sv.arcs.size(), rcMap);
+        } else {
+            uint32_t root = MapRoot();
+            if (tm.builtVersion != modelVer || tm.root != root || tm.bx0 != rcMap.left || tm.by0 != rcMap.top || tm.bx1 != rcMap.right || tm.by1 != rcMap.bottom) {
+                tm.Build(*model, root, rcMap.left, rcMap.top, rcMap.right, rcMap.bottom);
+                tm.builtVersion = modelVer;
+            }
+            g.DrawRects(tm.inst.data(), tm.inst.size(), rcMap, hiExt, 0.85f);
+        }
+    }
+    g.GpuTimerEnd();
+    double u0 = NowSec();
+    g.BeginUI();
+    auto* dc = g.dc();
+    if (!model && rcMap.right > rcMap.left) {
+        dc->FillRectangle(rcMap, g.Brush(0x131518));
+        Text(jobs.empty() ? (elevated ? T(L"Нажмите на диск сверху", L"Click a drive above") : T(L"Нажмите на диск сверху. Для мгновенной индексации через MFT нажмите «⚡ Ускорить» (права администратора)", L"Click a drive above. For instant MFT indexing press “⚡ Boost” (administrator rights)")) : T(L"Индексирую…", L"Indexing…"), rcMap, fC.Get(), C_DIM);
+    }
+    DrawMap();
+    DrawToolbar();
+    if (view != 2) {
+        DrawTabs();
+        if (leftTab == 0) DrawTree(rcList); else DrawFiles(rcList);
+    }
+    if (view == 0) DrawTypes(rcTypes);
+    // splitter lines
+    if (view == 0) {
+        dc->FillRectangle(RC(rcLeft.right, rcLeft.top, rcTypes.left, rcLeft.bottom), g.Brush(C_BG));
+        dc->FillRectangle(RC(0, rcLeft.bottom, (float)g.width, rcMap.top), g.Brush(C_BG));
+    } else if (Side()) dc->FillRectangle(RC(rcLeft.right, rcLeft.top, rcMap.left, rcLeft.bottom), g.Brush(C_BG));
+    DrawStatus();
+    if (!capTitle.empty() && capAlpha > 0.01f) {
+        float x0 = rcMap.left + 28 * S, y1 = rcMap.bottom - 44 * S;
+        float w = std::min(rcMap.right - rcMap.left - 56 * S, 980 * S);
+        D2D1_RECT_F box = RC(x0, y1 - 96 * S, x0 + w, y1);
+        D2D1_ROUNDED_RECT rr{box, 12 * S, 12 * S};
+        dc->FillRoundedRectangle(rr, g.Brush(0x07090C, 0.72f * capAlpha));
+        dc->FillRectangle(RC(box.left, box.top + 14 * S, box.left + 5 * S, box.bottom - 14 * S), g.Brush(C_ACC, capAlpha));
+        Text(capTitle, RC(box.left + 26 * S, box.top + 10 * S, box.right - 20 * S, box.top + 52 * S), fCap.Get(), 0xFFFFFF, capAlpha);
+        Text(capSub, RC(box.left + 26 * S, box.top + 52 * S, box.right - 20 * S, box.bottom - 10 * S), fCapSub.Get(), 0xD6DEE8, capAlpha);
+    }
+    if (beforePresent) { g.EndUIOnly(); beforePresent(); g.EndFrame(false); return; }
+    if (!shotPath.empty()) {
+        shotFrames++;
+        bool typesDone;
+        { std::lock_guard<std::mutex> lk(typeMu); typesDone = typeQueue.empty(); }
+        bool stable = jobs.empty() && !building && model && !animating && (typesDone || shotFrames > 200);
+        if (stable || shotFrames > 400) {
+            g.Snapshot(shotPath.c_str());
+            g.EndFrame(false);
+            shotPath.clear(); testRun = true;  // closing must not save test settings
+            PostMessageW(hwnd, WM_CLOSE, 0, 0);
+            return;
+        }
+        g.EndFrame(false);
+        Invalidate();
+        return;
+    }
+    double p0 = NowSec();
+    g.EndUIOnly();
+    segUi = (p0 - u0) * 1000;
+    g.EndFrame(!perfMode);
+    segPresent = (NowSec() - p0) * 1000;
+    if (animating || filterFocus || filterActive) Invalidate();
+}
+
+void App::RunUiTest() {
+    // Drives the real input handlers with synthetic coordinates; any crash lands in crash.txt.
+    std::wstring log;
+    int steps = 0;
+    auto step = [&](const wchar_t* what) { Render(); steps++; log += what; log += L"\n"; };
+    auto clickBtn = [&](int id, bool dbl = false) {
+        for (auto& b : btns) if (b.id == id) { OnMouseDown((b.r.left + b.r.right) / 2, (b.r.top + b.r.bottom) / 2, dbl); OnMouseUp((b.r.left + b.r.right) / 2, (b.r.top + b.r.bottom) / 2); return true; }
+        return false;
+    };
+    view = 0; leftTab = 0; Render();
+    float rh = RowH();
+    auto rowY = [&](int r) { return rcList.top + HdrH() + rh * r + rh / 2; };
+    for (int r = 1; r < 8; r++) { OnMouseDown(rcList.left + 200 * S, rowY(r), false); OnMouseUp(rcList.left + 200 * S, rowY(r)); OnMouseDown(rcList.left + 200 * S, rowY(r), true); OnMouseUp(rcList.left + 200 * S, rowY(r)); }
+    step(L"tree: click + double-click 7 rows");
+    for (int k = 0; k < 40; k++) OnKey(VK_DOWN);
+    OnKey(VK_RIGHT); OnKey(VK_RIGHT); OnKey(VK_LEFT); OnKey(VK_END); OnKey(VK_HOME); OnKey(VK_NEXT); OnKey(VK_PRIOR);
+    step(L"tree: keyboard");
+    for (int c = 0; c < 9; c++) {
+        float x = rcList.left; for (int q = 0; q < c; q++) x += colW[q] * S;
+        OnMouseDown(x + 20 * S, rcList.top + HdrH() / 2, false); OnMouseUp(x + 20 * S, rcList.top + HdrH() / 2);
+        Render();
+    }
+    sortCol = 3; sortDesc = true; BuildRows();
+    step(L"tree: sort by every column");
+    for (int k = 0; k < 30; k++) OnWheel(rcList.left + 100 * S, rowY(5), -120 * 5);
+    for (int k = 0; k < 30; k++) OnWheel(rcList.left + 100 * S, rowY(5), 120 * 5);
+    step(L"tree: wheel");
+    for (int k = 0; k < 50; k++) { float x = rcMap.left + (rcMap.right - rcMap.left) * (k % 10) / 10.f + 3, y = rcMap.top + (rcMap.bottom - rcMap.top) * (k / 10) / 5.f + 3; OnMouseMove(x, y); if (k % 7 == 0) { OnMouseDown(x, y, false); OnMouseUp(x, y); } Render(); }
+    step(L"treemap: hover + click 50 points");
+    for (int e = 0; e < 5; e++) { OnMouseDown(rcTypes.left + 100 * S, rcTypes.top + HdrH() + rh * e + rh / 2, false); OnMouseUp(rcTypes.left + 100 * S, rcTypes.top + HdrH() + rh * e + rh / 2); Render(); }
+    OnMouseDown(rcTypes.left + 100 * S, rcTypes.top + HdrH() + rh * 2 + rh / 2, true);
+    step(L"types: select + double-click -> files filter");
+    clickBtn(B_TAB_FILES);
+    for (wchar_t ch : std::wstring(L"Unreal")) OnChar(ch);
+    Render();
+    for (int k = 0; k < 6; k++) OnChar(8);
+    for (wchar_t ch : std::wstring(L"*.png")) OnChar(ch);
+    OnChar(13);
+    for (int k = 0; k < 20; k++) OnKey(VK_DOWN);
+    step(L"files: type filter, backspace, *.png, keys");
+    clickBtn(B_TAB_TREE);
+    clickBtn(B_VIEW1);
+    Render();
+    float cx = (rcMap.left + rcMap.right) / 2, cy = (rcMap.top + rcMap.bottom) / 2;
+    for (int k = 0; k < 60; k++) { OnWheel(cx + 40, cy - 30, 120); bub.Animate(0.05); Render(); }
+    for (int k = 0; k < 30; k++) { OnMouseMove(cx + k * 5, cy + k * 3); Render(); }
+    OnMouseDown(cx, cy, false); for (int k = 0; k < 20; k++) OnMouseMove(cx + k * 8, cy + k * 4); OnMouseUp(cx + 160, cy + 80);
+    step(L"bubbles: wheel zoom 60 ticks, hover, drag-pan");
+    OnMouseDown(cx, cy, true); OnMouseUp(cx, cy);
+    for (int k = 0; k < 40; k++) { bub.Animate(0.03); Render(); }
+    OnKey(VK_BACK); for (int k = 0; k < 40; k++) { bub.Animate(0.03); Render(); }
+    OnKey(VK_ESCAPE); for (int k = 0; k < 40; k++) { bub.Animate(0.03); Render(); }
+    for (int k = 0; k < 60; k++) { OnWheel(cx, cy, -120); bub.Animate(0.05); Render(); }
+    step(L"bubbles: double-click in, back, esc, zoom out");
+    for (int r = 1; r < 6; r++) { OnMouseDown(rcList.left + 150 * S, rowY(r), false); OnMouseUp(rcList.left + 150 * S, rowY(r)); for (int k = 0; k < 10; k++) { bub.Animate(0.05); Render(); } }
+    step(L"bubbles: tree rows fly the camera");
+    clickBtn(B_VIEW2); Render();
+    for (int k = 0; k < 20; k++) { OnMouseMove(rcMap.left + k * 40.f, rcMap.top + k * 20.f); Render(); }
+    step(L"tiles: hover");
+    {
+        clickBtn(B_VIEW5); Render();
+        float qx = (rcMap.left + rcMap.right) / 2, qy = (rcMap.top + rcMap.bottom) / 2;
+        OnMouseDown(qx, qy, false); for (int k = 0; k < 20; k++) { OnMouseMove(qx + k * 12, qy + k * 3); Render(); } OnMouseUp(qx + 240, qy + 60);
+        for (int k = 0; k < 15; k++) { OnWheel(qx, qy, 120); city.Animate(0.05); Render(); }
+        for (int k = 0; k < 15; k++) { OnMouseMove(qx + k * 7, qy - k * 5); Render(); }
+        OnMouseDown(qx, qy, true); OnMouseUp(qx, qy);
+        int p = city.Pick(qx, qy);
+        if (p >= 0) city.DropBomb(p);
+        for (int f = 0; f < 120; f++) { city.Animate(1 / 60.0); Render(); }
+        OnKey(VK_ESCAPE); for (int f = 0; f < 40; f++) { city.Animate(0.03); Render(); }
+        step(L"city: orbit, zoom, hover, fly, bomb animation, reset");
+    }
+    {
+        clickBtn(B_VIEW6); Render();
+        float qx = (rcMap.left + rcMap.right) / 2, qy = (rcMap.top + rcMap.bottom) / 2;
+        for (int k = 0; k < 25; k++) { OnWheel(qx, qy - 100, 120); lt.Animate(0.05); Render(); }
+        OnMouseDown(qx, qy, false); for (int k = 0; k < 15; k++) { OnMouseMove(qx + k * 9, qy + k * 4); Render(); } OnMouseUp(qx + 135, qy + 60);
+        for (int k = 0; k < 20; k++) { OnMouseMove(qx + k * 11 - 100, qy - k * 9); Render(); }
+        OnMouseDown(qx, qy, true); OnMouseUp(qx, qy); for (int f = 0; f < 30; f++) { lt.Animate(0.03); Render(); }
+        OnKey(VK_ESCAPE); for (int f = 0; f < 30; f++) { lt.Animate(0.03); Render(); }
+        step(L"ltree: zoom, pan, hover, fly, esc");
+    }
+    for (int vv : {B_VIEW3, B_VIEW4}) {
+        clickBtn(vv); Render();
+        float qx = (rcMap.left + rcMap.right) / 2, qy = (rcMap.top + rcMap.bottom) / 2;
+        for (int k = 0; k < 12; k++) {
+            float x = qx + (k % 4 - 1.5f) * 90 * S, y = (vv == B_VIEW4) ? rcMap.top + (40 + k * 22) * S : qy + (k / 4 - 1) * 120 * S;
+            OnMouseMove(x, y); OnMouseDown(x, y, false); OnMouseUp(x, y);
+            for (int f = 0; f < 15; f++) { sv.Animate(0.03); Render(); }
+        }
+        for (int k = 0; k < 20; k++) { OnWheel(qx, qy, k < 10 ? 120 : -120); sv.Animate(0.05); Render(); }
+        OnMouseDown(qx, qy, false); for (int k = 0; k < 15; k++) OnMouseMove(qx + k * 10, qy); OnMouseUp(qx + 150, qy);
+        OnKey(VK_BACK); OnKey(VK_ESCAPE); for (int f = 0; f < 30; f++) { sv.Animate(0.03); Render(); }
+        step(vv == B_VIEW3 ? L"sun: clicks, wheel, back, esc" : L"flame: clicks, wheel zoom, drag-pan, back, esc");
+    }
+    // splitters
+    clickBtn(B_VIEW0); Render();
+    OnMouseDown(rcLeft.right + 2 * S, (rcLeft.top + rcLeft.bottom) / 2, false); OnMouseMove(rcLeft.right - 200, (rcLeft.top + rcLeft.bottom) / 2); OnMouseUp(rcLeft.right - 200, (rcLeft.top + rcLeft.bottom) / 2);
+    OnMouseDown(200, rcLeft.bottom + 2 * S, false); OnMouseMove(200, rcLeft.bottom + 120); OnMouseUp(200, rcLeft.bottom + 120);
+    step(L"splitters");
+    g.Resize(900, 600); Render(); g.Resize(2400, 1300); Render(); g.Resize(1900, 1100);
+    step(L"resize");
+    wchar_t b[128]; _snwprintf_s(b, _TRUNCATE, L"OK %d steps, rows %zu, sel %u\n", steps, rows.size(), sel); log += b;
+    wchar_t exe[MAX_PATH]; GetModuleFileNameW(nullptr, exe, MAX_PATH);
+    std::wstring path = exe; path = path.substr(0, path.find_last_of(L'\\') + 1) + L"uitest.txt";
+    FILE* f = nullptr; _wfopen_s(&f, path.c_str(), L"w, ccs=UTF-8");
+    if (f) { fputws(log.c_str(), f); fclose(f); }
+    PostMessageW(hwnd, WM_CLOSE, 0, 0);
+}
+
+void App::RunDelTest() {
+    // Only ever touches the folder given with --deltest (confirmations are skipped just for it).
+    std::wstring log;
+    building = false;  // called from OnModel before it clears the flag
+    uint32_t root = model->vols[0].node;
+    uint32_t target = NONE;
+    const uint32_t* k = model->Kids(root);
+    for (uint32_t j = 0; j < model->n[root].count; j++) if (model->Name(k[j]) == L"victim") target = k[j];
+    wchar_t b[512];
+    _snwprintf_s(b, _TRUNCATE, L"before: root alloc %llu files %u; victim node %u files %u\n", (unsigned long long)model->n[root].alloc, model->n[root].files, target, target == NONE ? 0 : model->n[target].files);
+    log += b;
+    if (target != NONE) {
+        double t0 = NowSec();
+        Delete(target, true);
+        MSG m;
+        while (pendingDeletes && NowSec() - t0 < 60) { if (PeekMessageW(&m, nullptr, 0, 0, PM_REMOVE)) { TranslateMessage(&m); DispatchMessageW(&m); } else Sleep(1); }
+        _snwprintf_s(b, _TRUNCATE, L"after: root alloc %llu files %u; victim live %d; status: %s\n", (unsigned long long)model->n[root].alloc, model->n[root].files, (int)model->Live(target), status.c_str());
+        log += b;
+    }
+    wchar_t exe[MAX_PATH]; GetModuleFileNameW(nullptr, exe, MAX_PATH);
+    std::wstring path = exe; path = path.substr(0, path.find_last_of(L'\\') + 1) + L"deltest.txt";
+    FILE* f = nullptr; _wfopen_s(&f, path.c_str(), L"w, ccs=UTF-8");
+    if (f) { fputws(log.c_str(), f); fclose(f); }
+    delTestRoot.clear();
+    PostMessageW(hwnd, WM_CLOSE, 0, 0);
+}
+
+void App::RunPromo() {
+    // Scripted tour rendered at a fixed 60 fps and piped straight into ffmpeg (no frames on disk).
+    std::wstring cmd = L"ffmpeg -y -loglevel error -f rawvideo -pix_fmt bgra -s " + std::to_wstring(g.width) + L"x" + std::to_wstring(g.height) +
+                       L" -r 60 -i - -c:v libx264 -preset slow -crf 17 -pix_fmt yuv420p -movflags +faststart \"" + promoPath + L"\"";
+    SECURITY_ATTRIBUTES sa{sizeof(sa), nullptr, TRUE};
+    HANDLE rd = nullptr, wr = nullptr;
+    CreatePipe(&rd, &wr, &sa, 64 << 20);
+    SetHandleInformation(wr, HANDLE_FLAG_INHERIT, 0);
+    STARTUPINFOW si{sizeof(si)}; si.dwFlags = STARTF_USESTDHANDLES; si.hStdInput = rd;
+    si.hStdOutput = GetStdHandle(STD_OUTPUT_HANDLE); si.hStdError = GetStdHandle(STD_ERROR_HANDLE);
+    PROCESS_INFORMATION pi{};
+    std::vector<wchar_t> cl(cmd.begin(), cmd.end()); cl.push_back(0);
+    if (!CreateProcessW(nullptr, cl.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS, nullptr, nullptr, &si, &pi)) {
+        PostMessageW(hwnd, WM_CLOSE, 0, 0); return;
+    }
+    CloseHandle(rd);
+    std::vector<uint8_t> px;
+    beforePresent = [&] { if (g.ReadPixels(px)) { DWORD w; WriteFile(wr, px.data(), (DWORD)px.size(), &w, nullptr); } };
+    fixedDt = 1 / 60.0;
+    const Model& m = *model;
+    auto find = [&](const wchar_t* p) { return FindByPath(p); };
+    auto frames = [&](double sec, const std::function<void(int, int)>& f) {
+        int n = (int)(sec * 60);
+        for (int i = 0; i < n; i++) {
+            float t = (float)i / n;
+            capAlpha = std::clamp(std::min(t * 6.f, (1 - t) * 6.f), 0.f, 1.f);
+            if (f) f(i, n);
+            Render();
+        }
+    };
+    auto cap = [&](const wchar_t* a, const wchar_t* b) { capTitle = a; capSub = b; };
+    // 1. classic: walk down the tree, outlines jump around the treemap
+    view = 0; leftTab = 0; Layout();
+    uint32_t xr = m.vols[0].node;
+    expanded[xr] = 1; BuildRows(); sel = xr;
+    cap(L"WarpTree", L"Reads the NTFS file table directly. 1.27 million files in 0.48 s");
+    frames(3.2, [&](int i, int) { if (i % 18 == 17 && treeTop + 1 < (int)rows.size()) { int r = RowOf(sel); SelectRow(r + 1); } });
+    // 2. file types: light them up one by one
+    cap(L"File types", L"Click a type to light up every file of it");
+    frames(3.0, [&](int i, int) { int e = (i / 45) % 4; typeSel = e; hiExt = (uint32_t)e; });
+    typeSel = -1; hiExt = NONE;
+    // 3. bubbles
+    view = 1; Layout(); bub.FitAll(rcMap, true);
+    uint32_t games = find(L"X:\\Games\\SteamLibrary\\steamapps\\common"), star = find(L"X:\\Games\\SteamLibrary\\steamapps\\common\\Starfall Odyssey");
+    cap(L"Bubbles", L"Folders inside folders, zoom as deep as you want");
+    frames(4.6, [&](int i, int) {
+        if (i == 30 && games != NONE) { bub.FlyTo(m, games, rcMap); sel = games; }
+        if (i == 140 && star != NONE) { bub.FlyTo(m, star, rcMap); sel = star; }
+    });
+    // 4. sunburst
+    view = 3; Layout(); sv.Reset(BubbleRoot()); sel = NONE;
+    uint32_t users = find(L"X:\\Users\\Alex"), pics = find(L"X:\\Users\\Alex\\Pictures");
+    cap(L"Sunburst", L"Click a ring to go inside");
+    frames(4.0, [&](int i, int) {
+        if (i == 35 && users != NONE) sv.ZoomTo(m, users);
+        if (i == 120 && pics != NONE) sv.ZoomTo(m, pics);
+        if (i == 200) sv.ZoomTo(m, sv.root);
+    });
+    // 5. flame
+    view = 4; Layout(); sv.Reset(BubbleRoot());
+    uint32_t proj = find(L"X:\\Projects");
+    cap(L"Flame", L"The whole disk as a flame graph");
+    frames(3.4, [&](int i, int) { if (i == 30 && proj != NONE) sv.ZoomTo(m, proj); if (i > 110) sv.ZoomAt(1.012, rcMap.left + (rcMap.right - rcMap.left) * 0.3f, rcMap); });
+    // 6. L-tree
+    view = 6; Layout(); lt.Reset(BubbleRoot()); lt.FitAll(rcMap, true);
+    cap(L"L-Tree", L"Folders grow as branches, files hang as fruit");
+    frames(4.2, [&](int i, int) {
+        if (i > 40) lt.ZoomAt(1.006, (rcMap.left + rcMap.right) / 2 + 60 * S, rcMap.top + (rcMap.bottom - rcMap.top) * 0.34f, rcMap);
+    });
+    // 7. city: orbit, fly to the biggest building, drop a bomb
+    view = 5; Layout(); Render();
+    city.ResetCamera(); city.yaw = city.gyaw; city.pitch = city.gpitch; city.dist = city.gdist; city.tx = city.gtx; city.ty = city.gty; city.tz = city.gtz;
+    int big = -1; float best = -1;
+    for (int q = 0; q < (int)city.boxes.size(); q++) { const BoxInst& bx = city.boxes[q].b; float ar = (bx.x1 - bx.x0) * (bx.y1 - bx.y0); if (!(bx.flags & 64) && ar > best) { best = ar; big = q; } }
+    cap(L"3D City", L"Folders are terraces and files are buildings. Press B to blow one up, it goes to the Recycle Bin");
+    frames(7.0, [&](int i, int) {
+        city.gyaw += 0.0045;
+        if (i == 150 && big >= 0) { city.FlyTo(m, city.boxes[big].node); city.gyaw = city.yaw + 0.3; }
+        if (i == 250 && big >= 0) city.DropBomb(big);
+    });
+    // 8. search
+    view = 0; leftTab = 1; Layout();
+    if (allFiles.empty()) BuildAllFiles();
+    filter.clear(); ApplyFilterSync(); filterFocus = true;
+    cap(L"Search", L"Results while you type, even across 12 million names");
+    std::wstring word = L"pakchunk win";
+    frames(3.6, [&](int i, int) { int k = i / 7; if (k <= (int)word.size() && (int)filter.size() != k) { filter = word.substr(0, k); ApplyFilterSync(); } });
+    filterFocus = false;
+    // 9. end card over the bubbles
+    leftTab = 0; view = 1; Layout(); bub.FitAll(rcMap, false);
+    cap(L"WarpTree", L"Free and open source, for Windows");
+    frames(3.0, [&](int, int n) { (void)n; });
+    beforePresent = nullptr;
+    CloseHandle(wr);
+    WaitForSingleObject(pi.hProcess, 120000);
+    CloseHandle(pi.hProcess); CloseHandle(pi.hThread);
+    PostMessageW(hwnd, WM_CLOSE, 0, 0);
+}
+
+void App::RunPerf() {
+    std::wstring out;
+    wchar_t b[256];
+    auto stats = [&](const wchar_t* name, std::vector<double>& v) {
+        std::sort(v.begin(), v.end());
+        double sum = 0; for (double x : v) sum += x;
+        _snwprintf_s(b, _TRUNCATE, L"%-28s frames %zu  avg %.2f ms  p50 %.2f  p95 %.2f  max %.2f\n", name, v.size(), sum / v.size(), v[v.size() / 2], v[v.size() * 95 / 100], v.back());
+        out += b;
+    };
+    std::vector<double> t, tw, tu, tp;
+    view = 0; leftTab = 0; Layout();
+    // expand the 3 biggest folders so the tree is long
+    for (int k = 0; k < 6 && k < (int)rows.size(); k++) if (model->IsDir(rows[k].node) && !expanded[rows[k].node]) Toggle(k);
+    Render();
+    for (int i = 0; i < 300; i++) { treeTop = (i * 3) % std::max(1, (int)rows.size()); Render(); t.push_back(renderMs); }
+    stats(L"classic: scroll tree", t); t.clear();
+    for (int i = 0; i < 100; i++) { tm.builtVersion = ~0ull; Render(); t.push_back(tm.buildMs); }
+    _snwprintf_s(b, _TRUNCATE, L"treemap layout: %zu tiles, %zu rects\n", tm.inst.size(), tm.rects.size()); out += b;
+    stats(L"treemap full relayout", t); t.clear();
+    view = 1; Layout(); bub.FitAll(rcMap, true);
+    for (int i = 0; i < 400; i++) {
+        bub.ZoomAt(1.025, (rcMap.left + rcMap.right) / 2 + 37, (rcMap.top + rcMap.bottom) / 2 + 21, rcMap);
+        bub.camS = bub.tS; bub.camX = bub.tX; bub.camY = bub.tY;
+        Render(); t.push_back(renderMs); tw.push_back(segWalk); tu.push_back(segUi); tp.push_back(segPresent);
+    }
+    stats(L"  walk+pack", tw); stats(L"  ui+labels (d2d)", tu); stats(L"  present", tp); tw.clear(); tu.clear(); tp.clear();
+    _snwprintf_s(b, _TRUNCATE, L"bubbles: %zu circles last frame, %zu packs cached, zoom x%.0f\n", bub.inst.size(), bub.packs.size(), bub.camS / (0.47 * std::min(rcMap.right - rcMap.left, rcMap.bottom - rcMap.top))); out += b;
+    stats(L"bubbles: continuous zoom", t); t.clear();
+    bub.FitAll(rcMap, true);
+    for (int i = 0; i < 200; i++) { bub.Pan(3, 1); Render(); t.push_back(renderMs); tw.push_back(segWalk); tu.push_back(segUi); tp.push_back(segPresent); }
+    stats(L"  walk+pack", tw); stats(L"  ui+labels (d2d)", tu); stats(L"  present", tp);
+    _snwprintf_s(b, _TRUNCATE, L"bubbles overview: %zu circles\n", bub.inst.size()); out += b;
+    stats(L"bubbles: pan overview", t); t.clear();
+    view = 3; Layout(); sv.Reset(BubbleRoot());
+    for (int i = 0; i < 200; i++) { if (i % 40 == 0 && !sv.hits.empty()) { sv.ZoomTo(*model, sv.hits[std::min<size_t>(sv.hits.size() - 1, 3)].node); } sv.Animate(1 / 60.0); Render(); t.push_back(renderMs); }
+    _snwprintf_s(b, _TRUNCATE, L"sun: %zu segments last frame\n", sv.arcs.size()); out += b;
+    stats(L"sun: animated zooms", t); t.clear();
+    view = 4; Layout(); sv.Reset(BubbleRoot());
+    for (int i = 0; i < 200; i++) { sv.ZoomAt(1.03, (rcMap.left + rcMap.right) / 2 + 40, rcMap); sv.v0 = sv.t0; sv.v1 = sv.t1; Render(); t.push_back(renderMs); }
+    _snwprintf_s(b, _TRUNCATE, L"flame: %zu bars last frame\n", sv.rects.size()); out += b;
+    stats(L"flame: continuous zoom", t); t.clear();
+    view = 5; Layout(); Render();
+    for (int i = 0; i < 300; i++) { city.Orbit(4, i < 150 ? 0.5f : -0.5f); city.yaw = city.gyaw; city.pitch = city.gpitch; if (i % 3 == 0) city.ZoomAt(0.995, (rcMap.left + rcMap.right) / 2, (rcMap.top + rcMap.bottom) / 2); Render(); t.push_back(renderMs); }
+    _snwprintf_s(b, _TRUNCATE, L"city: %zu boxes, built in %.1f ms\n", city.boxes.size(), city.buildMs); out += b;
+    g.readVisible = true; Render(); g.readVisible = false; Render(); Render(); Render(); Render();
+    _snwprintf_s(b, _TRUNCATE, L"city: GPU culling kept %u of %zu boxes; GPU time of the map pass %.2f ms\n", g.lastVisible, city.boxes.size(), g.gpuMs); out += b;
+    stats(L"city: orbit + zoom", t); t.clear();
+    { double p0 = NowSec(); int hits = 0; for (int i = 0; i < 100; i++) hits += city.Pick(rcMap.left + i * 9.f, (rcMap.top + rcMap.bottom) / 2) >= 0; _snwprintf_s(b, _TRUNCATE, L"city: hover pick %.2f ms per mouse move (%d/100 hit)\n", (NowSec() - p0) * 10, hits); out += b; }
+    leftTab = 1; Layout();
+    double f0 = NowSec(); BuildAllFiles(); double f1 = NowSec();
+    filter = L"a"; ApplyFilterSync(); double f2 = NowSec(); size_t na = fileRows.size();
+    filter = L"*.png"; ApplyFilterSync(); double f3 = NowSec();
+    {
+        std::wstring word = L"texture";
+        std::wstring acc;
+        filter.clear(); ApplyFilterSync();
+        for (wchar_t ch : word) {
+            acc += ch; filter = acc;
+            double k0 = NowSec(); ApplyFilterSync(); double k1 = NowSec();
+            _snwprintf_s(b, _TRUNCATE, L"typing '%s' -> %zu files in %.2f ms%s\n", acc.c_str(), fileRows.size(), (k1 - k0) * 1000, searchIncremental ? L" (inside previous results)" : L"");
+            out += b;
+        }
+        filter = L"tex png"; double k0 = NowSec(); ApplyFilterSync();
+        _snwprintf_s(b, _TRUNCATE, L"two words 'tex png' -> %zu files in %.2f ms\n", fileRows.size(), (NowSec() - k0) * 1000); out += b;
+    }
+    _snwprintf_s(b, _TRUNCATE, L"files: sort all %zu files %.1f ms; filter 'a' -> %zu in %.1f ms; '*.png' -> %zu in %.1f ms\n", allFiles.size(), (f1 - f0) * 1000, na, (f2 - f1) * 1000, fileRows.size(), (f3 - f2) * 1000);
+    out += b;
+    _snwprintf_s(b, _TRUNCATE, L"start -> all drives indexed and built: %.2f s\n", allReady); out += b;
+    _snwprintf_s(b, _TRUNCATE, L"start -> first model ready: %.2f s; model build %.3f s; nodes %llu\n", firstModelTime, model->buildSeconds, (unsigned long long)model->liveNodes);
+    out += b;
+    PROCESS_MEMORY_COUNTERS pm{sizeof(pm)};
+    typedef BOOL(WINAPI * GPMI)(HANDLE, PROCESS_MEMORY_COUNTERS*, DWORD);
+    if (auto f = (GPMI)GetProcAddress(LoadLibraryW(L"psapi.dll"), "GetProcessMemoryInfo"))
+        if (f(GetCurrentProcess(), &pm, sizeof(pm))) { _snwprintf_s(b, _TRUNCATE, L"working set %.0f MB, peak %.0f MB\n", pm.WorkingSetSize / 1048576.0, pm.PeakWorkingSetSize / 1048576.0); out += b; }
+    wchar_t exe[MAX_PATH]; GetModuleFileNameW(nullptr, exe, MAX_PATH);
+    std::wstring path = exe; path = path.substr(0, path.find_last_of(L'\\') + 1) + L"perf.txt";
+    FILE* f = nullptr; _wfopen_s(&f, path.c_str(), L"w, ccs=UTF-8");
+    if (f) { fputws(out.c_str(), f); fclose(f); }
+    PostMessageW(hwnd, WM_CLOSE, 0, 0);
+}
+
+// ================= input =================
+void App::OnMouseDown(float x, float y, bool dbl) {
+    downX = x; downY = y; panMoved = false;
+    SetCapture(hwnd);
+    for (auto& b : btns) {
+        if (!In(b.r, x, y)) continue;
+        if (b.id >= B_DRIVE) {
+            auto& d = drives[b.id - B_DRIVE];
+            std::wstring root = std::wstring(1, d.letter) + L":\\";
+            bool scanned = false;
+            if (model) for (auto& v : model->vols) if (_wcsicmp(v.root.c_str(), root.c_str()) == 0) { scanned = true; Reveal(v.node, true); }
+            if (!scanned || dbl) StartScan(root);
+        } else switch (b.id) {
+            case B_SCAN_ALL: for (auto& d : drives) if (d.type == DRIVE_FIXED) StartScan(std::wstring(1, d.letter) + L":\\"); break;
+            case B_FOLDER: PickFolder(); break;
+            case B_RESCAN:
+                if (model && sel != NONE) { int v = model->VolumeOf(sel); if (v >= 0) StartScan(model->vols[v].root); }
+                else if (model) for (auto& v : model->vols) StartScan(v.root);
+                break;
+            case B_ELEVATE: Elevate(); break;
+            case B_LANG: {
+                g_en = !g_en;
+                g_pcName = T(L"Этот компьютер", L"This PC");
+                tc.map.clear();
+                { std::lock_guard<std::mutex> lk(typeMu); typeNames.clear(); typeAsked.clear(); typeQueue.clear(); }
+                SetWindowTextW(hwnd, elevated ? T(L"WarpTree  (администратор · MFT)", L"WarpTree  (administrator · MFT)") : L"WarpTree");
+                if (model && !building) RequestBuild();  // renames the virtual root
+                SaveSettings();
+            } break;
+            case B_VIEW6:
+                view = 6; Layout();
+                SaveSettings();
+                break;
+            case B_VIEW5:
+                view = 5; Layout();
+                SaveSettings();
+                break;
+            case B_VIEW3: case B_VIEW4:
+                view = b.id == B_VIEW3 ? 3 : 4; Layout();
+                if (sel != NONE && model) sv.ZoomTo(*model, model->IsDir(sel) ? sel : model->n[sel].parent);
+                SaveSettings();
+                break;
+            case B_VIEW0: case B_VIEW1: case B_VIEW2:
+                view = b.id - B_VIEW0; Layout();
+                if (view == 1 && sel != NONE && model) { bub.FitAll(rcMap, true); }
+                SaveSettings();
+                break;
+            case B_TAB_TREE: leftTab = 0; filterFocus = false; break;
+            case B_TAB_FILES:
+                leftTab = 1;
+                if (allFiles.empty() && model) { BuildAllFiles(); ApplyFilter(); }
+                else if (fileRows.empty() && filter.empty()) fileRows = allFiles;
+                break;
+        }
+        ReleaseCapture();
+        Invalidate();
+        return;
+    }
+    float splitHit = 5 * S;
+    if (view == 0 && std::fabs(x - (rcLeft.right + 2 * S)) < splitHit && y > rcLeft.top && y < rcLeft.bottom) { drag = 1; return; }
+    if (view == 0 && std::fabs(y - (rcLeft.bottom + 2 * S)) < splitHit) { drag = 2; return; }
+    if (Side() && std::fabs(x - (rcLeft.right + 2 * S)) < splitHit) { drag = 3; return; }
+    filterFocus = In(rcFilter, x, y);
+    if (filterFocus) { Invalidate(); return; }
+    // list header: sort or column resize
+    if (view != 2 && In(rcList, x, y) && y < rcList.top + HdrH()) {
+        if (leftTab == 0) {
+            float cx = rcList.left;
+            for (int c = 0; c < 9; c++) {
+                float w = colW[c] * S;
+                if (std::fabs(x - (cx + w)) < 4 * S) { drag = 10; dragCol = c; dragStart = x; dragVal = colW[c]; return; }
+                if (x >= cx && x < cx + w) {
+                    if (sortCol == c) sortDesc = !sortDesc; else { sortCol = c; sortDesc = c != 0; }
+                    BuildRows(); Invalidate(); return;
+                }
+                cx += w;
+            }
+        }
+        return;
+    }
+    // scrollbars
+    if (view != 2 && In(rcList, x, y) && x > rcList.right - 10 * S) { drag = leftTab == 0 ? 4 : 7; OnMouseMove(x, y); return; }
+    if (view == 0 && In(rcTypes, x, y) && x > rcTypes.right - 10 * S) { drag = 6; OnMouseMove(x, y); return; }
+    if (view != 2 && In(rcList, x, y)) {
+        focusArea = 0;
+        int r = (int)((y - rcList.top - HdrH()) / RowH());
+        if (leftTab == 0) {
+            int ri = treeTop + r;
+            if (ri < 0 || ri >= (int)rows.size()) return;
+            const Row& row = rows[ri];
+            float ex = rcList.left + 6 * S + row.depth * 16 * S;
+            if (x >= ex - 2 * S && x < ex + 14 * S) { Toggle(ri); sel = row.node; return; }
+            sel = row.node;
+            if (dbl) { if (model->IsDir(row.node)) Toggle(ri); else OpenItem(row.node); }
+            if ((view == 1 || view == 5 || view == 6 || view == 3 || view == 4) && model->IsDir(sel) && !dbl) FlyMap(sel);
+        } else {
+            int ri = fileTop + r;
+            if (ri < 0 || ri >= (int)fileRows.size()) return;
+            fileSel = ri; sel = fileRows[ri];
+            if (dbl) OpenItem(sel);
+            if (Side()) FlyMap(sel);
+        }
+        Invalidate();
+        return;
+    }
+    if (view == 0 && In(rcTypes, x, y) && model) {
+        focusArea = 1;
+        int r = (int)((y - rcTypes.top - HdrH()) / RowH());
+        if (r < 0) return;
+        int e = typeTop + r;
+        if (e >= 0 && e < (int)model->exts.size()) {
+            if (typeSel == e) { typeSel = -1; hiExt = NONE; } else { typeSel = e; hiExt = (uint32_t)e; }
+            if (dbl && leftTab == 1) {}
+            if (dbl) {
+                leftTab = 1; filter = L"*." + model->exts[e].name;
+                if (allFiles.empty()) BuildAllFiles();
+                ApplyFilter(); Layout();
+            }
+        }
+        Invalidate();
+        return;
+    }
+    if (In(rcMap, x, y) && model) {
+        focusArea = 2;
+        if (view == 1) {
+            drag = 5;  // pan or click
+            if (dbl) {
+                int h = bub.HitDrawn(x, y);
+                if (h >= 0) {
+                    uint32_t n = bub.drawn[h].node;
+                    if (!model->IsDir(n)) n = model->n[n].parent;
+                    bub.FlyTo(*model, n, rcMap);
+                    Reveal(bub.drawn[h].node, false);
+                }
+                drag = 0;
+            }
+        } else if (view == 6) {
+            drag = 15;
+            if (dbl) { int hh = lt.Hit(x, y); if (hh >= 0) { lt.FlyTo(lt.hits[hh].node, rcMap); Reveal(lt.hits[hh].node, false); } drag = 0; }
+        } else if (view == 5) {
+            drag = (GetKeyState(VK_SHIFT) & 0x8000) ? 14 : 13;  // orbit, or pan with Shift
+            if (drag == 13) { city.SetPivot(x, y); city.velYaw = city.velPitch = 0; city.dragging = true; lastDragMove = NowSec(); }
+            if (dbl) { int p = city.Pick(x, y); if (p >= 0) { city.FlyTo(*model, city.boxes[p].node); Reveal(city.boxes[p].node, false); } drag = 0; }
+        } else if (view >= 3) {
+            drag = view == 4 ? 11 : 12;  // flame pans horizontally; sunburst clicks
+        } else {
+            int h = tm.Hit(x, y);
+            if (h >= 0) {
+                uint32_t n = tm.rects[h].node;
+                Reveal(n, false);
+                if (dbl) OpenItem(n);
+            }
+        }
+        Invalidate();
+    }
+}
+
+void App::OnMouseUp(float x, float y) {
+    ReleaseCapture();
+    if (drag == 5 && !panMoved && model) {
+        int h = bub.HitDrawn(x, y);
+        if (h >= 0) Reveal(bub.drawn[h].node, false);
+    }
+    city.dragging = false;
+    if (drag == 15 && !panMoved && model) { int hh = lt.Hit(x, y); if (hh >= 0) Reveal(lt.hits[hh].node, false); }
+    if ((drag == 13 || drag == 14) && !panMoved && model) {
+        int p = city.Pick(x, y);
+        if (p >= 0) Reveal(city.boxes[p].node, false);
+        city.velYaw = city.velPitch = 0;
+    }
+    if (drag == 13 && panMoved && NowSec() - lastDragMove > 0.08) city.velYaw = city.velPitch = 0;  // released after stopping: no fling
+    if ((drag == 11 || drag == 12) && !panMoved && model) {
+        int h = sv.Hit(x, y);
+        if (h >= 0) {
+            uint32_t n = sv.hits[h].node;
+            if (n == sv.focus && n != sv.root) {          // clicking the centre / top bar goes one level up
+                uint32_t p = model->n[n].parent;
+                if (p != NONE) sv.ZoomTo(*model, p);
+                Reveal(p, false);
+            } else {
+                Reveal(n, false);
+                if (model->IsDir(n)) sv.ZoomTo(*model, n);
+            }
+        }
+    }
+    if (drag >= 1 && drag <= 3) SaveSettings();
+    drag = 0;
+    Invalidate();
+}
+
+void App::OnMouseMove(float x, float y) {
+    float px = mx, py = my;
+    mx = x; my = y;
+    float H = rcStatus.top - rcTool.bottom;
+    switch (drag) {
+    case 1: splitX = std::clamp(x / g.width, 0.2f, 0.9f); Invalidate(); return;
+    case 2: splitY = std::clamp((y - rcTool.bottom) / H, 0.15f, 0.9f); Invalidate(); return;
+    case 3: bubSplit = std::clamp(x / g.width, 0.15f, 0.8f); Invalidate(); return;
+    case 4: case 7: {
+        int total = drag == 4 ? (int)rows.size() : (int)fileRows.size();
+        float t = (y - rcList.top - HdrH()) / std::max(1.f, rcList.bottom - rcList.top - HdrH());
+        int top = (int)(std::clamp(t, 0.f, 1.f) * std::max(0, total - VisibleRows()));
+        (drag == 4 ? treeTop : fileTop) = top;
+        Invalidate(); return;
+    }
+    case 6: if (model) {
+        float t = (y - rcTypes.top - HdrH()) / std::max(1.f, rcTypes.bottom - rcTypes.top - HdrH());
+        typeTop = (int)(std::clamp(t, 0.f, 1.f) * (float)model->exts.size());
+        Invalidate();
+    } return;
+    case 5:
+        if (std::fabs(x - downX) + std::fabs(y - downY) > 3 * S) panMoved = true;
+        if (panMoved) { bub.Pan(x - px, y - py); Invalidate(); }
+        return;
+    case 11:
+        if (std::fabs(x - downX) + std::fabs(y - downY) > 3 * S) panMoved = true;
+        if (panMoved) { sv.PanPx(x - px, rcMap); Invalidate(); }
+        return;
+    case 12:
+        if (std::fabs(x - downX) + std::fabs(y - downY) > 3 * S) panMoved = true;
+        return;
+    case 15:
+        if (std::fabs(x - downX) + std::fabs(y - downY) > 3 * S) panMoved = true;
+        if (panMoved) { lt.Pan(x - px, y - py); Invalidate(); }
+        return;
+    case 13: case 14:
+        if (std::fabs(x - downX) + std::fabs(y - downY) > 3 * S) panMoved = true;
+        if (panMoved) {
+            if (drag == 13) city.Orbit(x - px, y - py, NowSec() - lastDragMove);
+            else city.PanPx(x - px, y - py);
+            lastDragMove = NowSec();
+            Invalidate();
+        }
+        return;
+    case 10: colW[dragCol] = std::max(30.f, dragVal + (x - dragStart) / S); Invalidate(); return;
+    }
+    uint32_t nh = NONE;
+    if (model && In(rcMap, x, y)) {
+        if (view == 1) { int h = bub.HitDrawn(x, y); if (h >= 0) nh = bub.drawn[h].node; }
+        else if (view == 5) { int p = city.Pick(x, y); if (p >= 0) nh = city.boxes[p].node; }
+        else if (view == 6) { int hh = lt.Hit(x, y); if (hh >= 0) nh = lt.hits[hh].node; }
+        else if (view >= 3) { int h = sv.Hit(x, y); if (h >= 0) nh = sv.hits[h].node; }
+        else { int h = tm.Hit(x, y); if (h >= 0) nh = tm.rects[h].node; }
+    }
+    bool overToolbar = In(rcTool, x, y);
+    if (nh != hover || overToolbar) { hover = nh; if (nh != NONE) status.clear(); Invalidate(); }
+    // cursor
+    LPCWSTR cur = IDC_ARROW;
+    if ((view == 0 && std::fabs(x - (rcLeft.right + 2 * S)) < 5 * S && y > rcLeft.top && y < rcLeft.bottom) || (Side() && std::fabs(x - (rcLeft.right + 2 * S)) < 5 * S)) cur = IDC_SIZEWE;
+    else if (view == 0 && std::fabs(y - (rcLeft.bottom + 2 * S)) < 5 * S) cur = IDC_SIZENS;
+    else if (view != 2 && leftTab == 0 && In(rcList, x, y) && y < rcList.top + HdrH()) {
+        float cx = rcList.left;
+        for (int c = 0; c < 9; c++) { cx += colW[c] * S; if (std::fabs(x - cx) < 4 * S) cur = IDC_SIZEWE; }
+    } else if (In(rcFilter, x, y)) cur = IDC_IBEAM;
+    SetCursor(LoadCursorW(nullptr, cur));
+}
+
+void App::OnWheel(float x, float y, int delta) {
+    int lines = -delta / 40;
+    if (view == 1 && In(rcMap, x, y)) {
+        bub.ZoomAt(std::pow(1.0018, delta), x, y, rcMap);
+        Invalidate();
+        return;
+    }
+    if (view == 6 && In(rcMap, x, y)) { lt.ZoomAt(std::pow(1.0018, delta), x, y, rcMap); Invalidate(); return; }
+    if (view == 5 && In(rcMap, x, y)) { city.ZoomAt(std::pow(1.0016, -delta), x, y); Invalidate(); return; }
+    if (view == 4 && In(rcMap, x, y)) { sv.ZoomAt(std::pow(1.0025, delta), x, rcMap); Invalidate(); return; }
+    if (view == 3 && In(rcMap, x, y) && model) {
+        // wheel up dives into the segment under the cursor, wheel down climbs out
+        if (delta > 0) { int h = sv.Hit(x, y); if (h >= 0 && model->IsDir(sv.hits[h].node) && sv.hits[h].node != sv.focus) sv.ZoomTo(*model, sv.hits[h].node); }
+        else if (sv.focus != sv.root && sv.focus != NONE) { uint32_t p = model->n[sv.focus].parent; if (p != NONE) sv.ZoomTo(*model, p); }
+        Invalidate();
+        return;
+    }
+    if (In(rcList, x, y) || (view != 2 && In(rcLeft, x, y))) {
+        if (leftTab == 0) treeTop = std::max(0, treeTop + lines); else fileTop = std::max(0, fileTop + lines);
+    } else if (In(rcTypes, x, y)) typeTop = std::max(0, typeTop + lines);
+    Invalidate();
+}
+
+void App::OnRightClick(float x, float y) {
+    if (!model) return;
+    uint32_t node = NONE;
+    if (view != 2 && In(rcList, x, y) && y > rcList.top + HdrH()) {
+        int r = (int)((y - rcList.top - HdrH()) / RowH());
+        if (leftTab == 0) { int ri = treeTop + r; if (ri >= 0 && ri < (int)rows.size()) node = rows[ri].node; }
+        else { int ri = fileTop + r; if (ri >= 0 && ri < (int)fileRows.size()) { node = fileRows[ri]; fileSel = ri; } }
+    } else if (In(rcMap, x, y)) {
+        if (view == 1) { int h = bub.HitDrawn(x, y); if (h >= 0) node = bub.drawn[h].node; }
+        else if (view == 5) { int p = city.Pick(x, y); if (p >= 0) node = city.boxes[p].node; }
+        else if (view == 6) { int hh = lt.Hit(x, y); if (hh >= 0) node = lt.hits[hh].node; }
+        else if (view >= 3) { int h = sv.Hit(x, y); if (h >= 0) node = sv.hits[h].node; }
+        else { int h = tm.Hit(x, y); if (h >= 0) node = tm.rects[h].node; }
+    }
+    if (node == NONE) return;
+    sel = node;
+    Render();
+    POINT pt{(LONG)x, (LONG)y};
+    ClientToScreen(hwnd, &pt);
+    ContextMenu(node, pt);
+    Invalidate();
+}
+
+void App::OnChar(wchar_t c) {
+    if (!filterFocus) return;
+    if (c == 8) { if (!filter.empty()) filter.pop_back(); }
+    else if (c == 27) { filterFocus = false; }
+    else if (c == 13) { filterFocus = false; }
+    else if (c == 1) { filter.clear(); }  // Ctrl+A clears for quick retyping
+    else if (c == 22) {  // Ctrl+V
+        if (OpenClipboard(hwnd)) {
+            if (HANDLE h = GetClipboardData(CF_UNICODETEXT)) { if (auto* p = (wchar_t*)GlobalLock(h)) { filter += p; GlobalUnlock(h); } }
+            CloseClipboard();
+        }
+    } else if (c >= 32) filter += c;
+    else return;
+    if (model) { if (allFiles.empty()) BuildAllFiles(); ApplyFilter(); }
+    Invalidate();
+}
+
+void App::OnKey(WPARAM vk) {
+    bool ctrl = GetKeyState(VK_CONTROL) & 0x8000, shift = GetKeyState(VK_SHIFT) & 0x8000;
+    if (vk == 'F' && ctrl) {
+        leftTab = 1; filterFocus = true;
+        if (view == 2) view = 0;
+        if (allFiles.empty() && model) { BuildAllFiles(); ApplyFilter(); }
+        Invalidate(); return;
+    }
+    if (filterFocus) {
+        if (vk == VK_DOWN) { filterFocus = false; SelectRow(0); }
+        return;
+    }
+    if (vk == VK_F5) { if (model && sel != NONE) { int v = model->VolumeOf(sel); if (v >= 0) StartScan(model->vols[v].root); } return; }
+    if (vk == '1' && ctrl) { view = 0; Invalidate(); return; }
+    if (vk == '2' && ctrl) { view = 1; Layout(); Invalidate(); return; }
+    if (vk == '3' && ctrl) { view = 2; Invalidate(); return; }
+    if (vk == '4' && ctrl) { view = 3; Layout(); Invalidate(); return; }
+    if (vk == '5' && ctrl) { view = 4; Layout(); Invalidate(); return; }
+    if (vk == '6' && ctrl) { view = 5; Layout(); Invalidate(); return; }
+    if (vk == '7' && ctrl) { view = 6; Layout(); Invalidate(); return; }
+    if (!model) return;
+    if (view == 6 && (vk == VK_BACK || vk == VK_ESCAPE)) {
+        if (vk == VK_ESCAPE || sel == NONE) lt.FitAll(rcMap, false);
+        else { uint32_t p = model->n[sel].parent; if (p != NONE && p != 0) { lt.FlyTo(p, rcMap); Reveal(p, false); } }
+        Invalidate(); return;
+    }
+    if (view == 5 && (vk == VK_BACK || vk == VK_ESCAPE)) {
+        if (vk == VK_ESCAPE) city.ResetCamera();
+        else if (sel != NONE) { uint32_t p = model->n[sel].parent; if (p != NONE && p != 0) { city.FlyTo(*model, p); Reveal(p, false); } }
+        Invalidate(); return;
+    }
+    if (view == 5 && vk == 'B' && sel != NONE) { BombDelete(sel); return; }
+    if (view >= 3 && (vk == VK_BACK || vk == VK_ESCAPE)) {
+        if (vk == VK_ESCAPE) sv.ZoomTo(*model, sv.root);
+        else if (sv.focus != sv.root && sv.focus != NONE) { uint32_t p = model->n[sv.focus].parent; if (p != NONE) sv.ZoomTo(*model, p); }
+        Invalidate(); return;
+    }
+    if (view == 1 && (vk == VK_BACK || vk == VK_ESCAPE)) {
+        if (vk == VK_ESCAPE) bub.FitAll(rcMap, false);
+        else if (bub.focus != NONE && bub.focus != bub.root) {
+            uint32_t p = model->n[bub.focus].parent;
+            if (p == NONE) p = bub.root;
+            if (p == 0 && bub.root != 0) p = bub.root;
+            bub.FlyTo(*model, p, rcMap);
+        }
+        Invalidate(); return;
+    }
+    if (sel != NONE && vk == VK_DELETE) { Delete(sel, shift); return; }
+    if (sel != NONE && vk == 'C' && ctrl) { CopyPath(sel); return; }
+    int vis = VisibleRows();
+    if (leftTab == 0) {
+        int r = RowOf(sel);
+        switch (vk) {
+        case VK_DOWN: SelectRow(r + 1); break;
+        case VK_UP: SelectRow(std::max(0, r - 1)); break;
+        case VK_NEXT: SelectRow(r + vis); break;
+        case VK_PRIOR: SelectRow(std::max(0, r - vis)); break;
+        case VK_HOME: SelectRow(0); break;
+        case VK_END: SelectRow((int)rows.size() - 1); break;
+        case VK_RIGHT: if (r >= 0) { if (model->IsDir(sel) && !expanded[sel]) Toggle(r); else SelectRow(r + 1); } break;
+        case VK_LEFT:
+            if (r >= 0) {
+                if (expanded[sel] && model->IsDir(sel)) Toggle(r);
+                else { uint32_t p = model->n[sel].parent; int pr = RowOf(p); if (pr >= 0) SelectRow(pr); }
+            }
+            break;
+        case VK_RETURN: if (sel != NONE) { if (!model->IsDir(sel)) OpenItem(sel); else if (Side()) FlyMap(sel); else ShowInExplorer(sel); } break;
+        }
+        if ((view == 1 || view == 5 || view == 6) && (vk == VK_DOWN || vk == VK_UP) && sel != NONE && model->IsDir(sel)) FlyMap(sel);  // sun/flame only highlight
+    } else {
+        int r = fileSel;
+        switch (vk) {
+        case VK_DOWN: SelectRow(r + 1); break;
+        case VK_UP: SelectRow(std::max(0, r - 1)); break;
+        case VK_NEXT: SelectRow(r + vis); break;
+        case VK_PRIOR: SelectRow(std::max(0, r - vis)); break;
+        case VK_HOME: SelectRow(0); break;
+        case VK_END: SelectRow((int)fileRows.size() - 1); break;
+        case VK_RETURN: if (sel != NONE) OpenItem(sel); break;
+        }
+    }
+    Invalidate();
+}
+
+// ================= window =================
+static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
+    App* a = g_app;
+    if (a && (a->cm3 || a->cm2) && (msg == WM_INITMENUPOPUP || msg == WM_DRAWITEM || msg == WM_MEASUREITEM || msg == WM_MENUCHAR)) {
+        LRESULT r = 0;
+        if (a->cm3 && SUCCEEDED(a->cm3->HandleMenuMsg2(msg, wp, lp, &r))) return r;
+        if (a->cm2 && SUCCEEDED(a->cm2->HandleMenuMsg(msg, wp, lp))) return 0;
+    }
+    switch (msg) {
+    case WM_PAINT: {
+        PAINTSTRUCT ps; BeginPaint(h, &ps); EndPaint(h, &ps);
+        if (a) a->Render();
+        return 0;
+    }
+    case WM_ERASEBKGND: return 1;
+    case WM_SIZE: if (a && wp != SIZE_MINIMIZED) { a->g.Resize(LOWORD(lp), HIWORD(lp)); a->Invalidate(); } return 0;
+    case WM_DPICHANGED: {
+        if (a) { a->S = HIWORD(wp) / 96.f; a->CreateFonts(); }
+        RECT* r = (RECT*)lp;
+        SetWindowPos(h, nullptr, r->left, r->top, r->right - r->left, r->bottom - r->top, SWP_NOZORDER | SWP_NOACTIVATE);
+        return 0;
+    }
+    case WM_LBUTTONDOWN: if (a) a->OnMouseDown((float)GET_X_LPARAM(lp), (float)GET_Y_LPARAM(lp), false); return 0;
+    case WM_LBUTTONDBLCLK: if (a) a->OnMouseDown((float)GET_X_LPARAM(lp), (float)GET_Y_LPARAM(lp), true); return 0;
+    case WM_LBUTTONUP: if (a) a->OnMouseUp((float)GET_X_LPARAM(lp), (float)GET_Y_LPARAM(lp)); return 0;
+    case WM_RBUTTONDOWN: case WM_MBUTTONDOWN:
+        if (a && a->view == 5 && In(a->rcMap, (float)GET_X_LPARAM(lp), (float)GET_Y_LPARAM(lp))) {
+            a->downX = (float)GET_X_LPARAM(lp); a->downY = (float)GET_Y_LPARAM(lp); a->panMoved = false;
+            a->mx = a->downX; a->my = a->downY;
+            a->drag = 14; SetCapture(h);
+            if (msg == WM_RBUTTONDOWN) a->rightDown = true; else a->midDown = true;
+        }
+        return 0;
+    case WM_CAPTURECHANGED:
+        if (a && (HWND)lp != h) { if (a->drag) a->drag = 0; a->rightDown = a->midDown = false; a->city.dragging = false; }
+        return 0;
+    case WM_MBUTTONUP: if (a && a->midDown) { a->midDown = false; a->drag = 0; ReleaseCapture(); } return 0;
+    case WM_RBUTTONUP:
+        if (a) {
+            bool panned = a->rightDown && a->panMoved;
+            if (a->rightDown) { a->rightDown = false; a->drag = 0; ReleaseCapture(); }
+            if (!panned) a->OnRightClick((float)GET_X_LPARAM(lp), (float)GET_Y_LPARAM(lp));
+        }
+        return 0;
+    case WM_MOUSEMOVE: {
+        if (a) a->OnMouseMove((float)GET_X_LPARAM(lp), (float)GET_Y_LPARAM(lp));
+        TRACKMOUSEEVENT t{sizeof(t), TME_LEAVE, h, 0}; TrackMouseEvent(&t);
+        return 0;
+    }
+    case WM_MOUSELEAVE: if (a) { a->hover = NONE; a->mx = a->my = -1000; a->Invalidate(); } return 0;
+    case WM_SETCURSOR: if (LOWORD(lp) == HTCLIENT) return TRUE; break;
+    case WM_MOUSEWHEEL: if (a) { POINT p{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)}; ScreenToClient(h, &p); a->OnWheel((float)p.x, (float)p.y, GET_WHEEL_DELTA_WPARAM(wp)); } return 0;
+    case WM_XBUTTONUP: if (a && a->Side()) a->OnKey(VK_BACK); return TRUE;
+    case WM_KEYDOWN: if (a) a->OnKey(wp); return 0;
+    case WM_CHAR: if (a) a->OnChar((wchar_t)wp); return 0;
+    case WM_TIMER: if (a) { if (wp == 2) a->Render(); else a->Invalidate(); } return 0;
+    case WM_SCANDONE: if (a) a->OnScanDone(); return 0;
+    case WM_MODELREADY: if (a) a->OnModel((Model*)lp); return 0;
+    case WM_DELDONE: if (a) a->OnDeleteDone((DelResult*)lp); return 0;
+    case WM_TYPENAME: if (a) a->Invalidate(); return 0;
+    case WM_SEARCHDONE: if (a) a->OnSearchDone(); return 0;
+    case WM_FILESREADY: if (a) a->OnFilesReady((std::pair<uint64_t, std::vector<uint32_t>>*)lp); return 0;
+    case WM_GETMINMAXINFO: ((MINMAXINFO*)lp)->ptMinTrackSize = {800, 500}; return 0;
+    case WM_CLOSE: if (a) a->SaveSettings(); DestroyWindow(h); return 0;
+    case WM_DESTROY: PostQuitMessage(0); return 0;
+    }
+    return DefWindowProcW(h, msg, wp, lp);
+}
+
+int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int show) {
+    int argc = 0;
+    wchar_t** argv = CommandLineToArgvW(GetCommandLineW(), &argc);
+    for (int i = 1; i < argc; i++) if (wcscmp(argv[i], L"--bench") == 0) return RunBench(argc, argv);
+    InstallCrashHandler();
+    SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    App app;
+    g_app = &app;
+    app.startTime = NowSec();
+    app.elevated = IsElevated();
+    app.LoadSettings();
+    std::vector<std::wstring> targets;
+    int W = 1600, H = 1000;
+    bool hidden = false;
+    for (int i = 1; i < argc; i++) {
+        std::wstring s = argv[i];
+        if (s == L"--scan") { while (i + 1 < argc && argv[i + 1][0] != L'-') targets.push_back(argv[++i]); }
+        else if (s == L"--view" && i + 1 < argc) { std::wstring v = argv[++i]; app.view = v == L"bubbles" ? 1 : v == L"tiles" ? 2 : v == L"sun" ? 3 : v == L"flame" ? 4 : v == L"city" ? 5 : v == L"ltree" ? 6 : 0; }
+        else if (s == L"--shot" && i + 1 < argc) { app.shotPath = argv[++i]; hidden = true; }
+        else if (s == L"--size" && i + 1 < argc) { swscanf_s(argv[++i], L"%dx%d", &W, &H); }
+        else if (s == L"--files" ) app.leftTab = 1;
+        else if (s == L"--fly" && i + 1 < argc) app.flyPath = argv[++i];
+        else if (s == L"--bombshot") app.bombShot = true;
+        else if (s == L"--demo") app.demoMode = true;
+        else if (s == L"--promo" && i + 1 < argc) { app.promoPath = argv[++i]; app.demoMode = true; hidden = true; }
+        else if (s == L"--lang" && i + 1 < argc) { g_en = std::wstring(argv[++i]) == L"en"; g_pcName = T(L"Этот компьютер", L"This PC"); }
+        else if (s == L"--perf") { app.perfMode = true; hidden = true; }
+        else if (s == L"--deltest" && i + 1 < argc) { app.delTestRoot = argv[++i]; app.testRun = true; hidden = true; targets.push_back(app.delTestRoot); }
+        else if (s == L"--uitest") { app.uiTest = true; app.testRun = true; hidden = true; }
+        else if (s == L"--filter" && i + 1 < argc) { app.leftTab = 1; app.filter = argv[++i]; }
+    }
+    WNDCLASSEXW wc{sizeof(wc)};
+    wc.style = CS_DBLCLKS;
+    wc.lpfnWndProc = WndProc; wc.hInstance = inst;
+    wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+    wc.hIcon = LoadIconW(inst, MAKEINTRESOURCEW(1));
+    wc.lpszClassName = L"WarpTreeMain";
+    RegisterClassExW(&wc);
+    DWORD ex = hidden ? (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE) : 0;
+    HWND h = CreateWindowExW(ex, wc.lpszClassName, app.elevated ? T(L"WarpTree  (администратор · MFT)", L"WarpTree  (administrator · MFT)") : L"WarpTree", WS_OVERLAPPEDWINDOW,
+                             hidden ? -32000 : CW_USEDEFAULT, hidden ? -32000 : CW_USEDEFAULT, W, H, nullptr, nullptr, inst, nullptr);
+    app.hwnd = h;
+    BOOL dark = TRUE;
+    DwmSetWindowAttribute(h, 20, &dark, sizeof(dark));
+    SetDarkMenus(h);
+    app.S = GetDpiForWindow(h) / 96.f;
+    if (!hidden) {
+        // size relative to the monitor work area on first start
+        MONITORINFO mi{sizeof(mi)};
+        GetMonitorInfoW(MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST), &mi);
+        int mw = mi.rcWork.right - mi.rcWork.left, mh = mi.rcWork.bottom - mi.rcWork.top;
+        int w = (int)(mw * 0.82), hh = (int)(mh * 0.85);
+        SetWindowPos(h, nullptr, mi.rcWork.left + (mw - w) / 2, mi.rcWork.top + (mh - hh) / 2, w, hh, SWP_NOZORDER);
+    } else {
+        RECT r{0, 0, W, H};  // --size is the client area (video frames need exact, even sizes)
+        AdjustWindowRectExForDpi(&r, WS_OVERLAPPEDWINDOW, FALSE, ex, GetDpiForWindow(h));
+        SetWindowPos(h, nullptr, -32000, -32000, r.right - r.left, r.bottom - r.top, SWP_NOZORDER | SWP_NOACTIVATE);
+    }
+    if (!app.g.Init(h)) { MessageBoxW(h, T(L"Direct3D 11 недоступен", L"Direct3D 11 is not available"), L"WarpTree", MB_ICONERROR); return 1; }
+    if (hidden) {
+        RECT rc; GetClientRect(h, &rc);
+        app.g.Resize(rc.right, rc.bottom);
+    }
+    app.CreateFonts();
+    if (app.demoMode) {
+        Drive d; d.letter = L'X'; d.label = L"Demo"; d.fs = L"NTFS"; d.type = DRIVE_FIXED; d.total = 1600ull << 30; d.freeBytes = 240ull << 30;
+        app.drives.push_back(d);
+        app.elevated = true;  // hides the elevation button in screenshots
+        targets.clear();
+    } else app.EnumDrives();
+    app.typeThread = std::thread([&] { app.TypeWorker(); });
+    if (targets.empty() && app.elevated) {
+        // with MFT access a full index takes about a second per drive: restore the last set, or every NTFS drive
+        wchar_t b[1024];
+        GetPrivateProfileStringW(L"scan", L"targets", L"", b, 1024, IniPath().c_str());
+        std::wstring t = b;
+        size_t p = 0;
+        while (p < t.size()) { size_t e = t.find(L';', p); if (e == std::wstring::npos) e = t.size(); if (e > p) targets.push_back(t.substr(p, e - p)); p = e + 1; }
+        if (targets.empty()) for (auto& d : app.drives) if (d.type == DRIVE_FIXED && d.fs == L"NTFS") targets.push_back(std::wstring(1, d.letter) + L":");
+    }
+    for (auto& t : targets) app.StartScan(t);
+    if (app.demoMode) { app.pendingScans.push_back(MakeDemoScan()); app.lastStat = T(L"X:\\ демо-диск", L"X:\\ demo drive"); app.RequestBuild(); }
+    if (!hidden) { ShowWindow(h, show); UpdateWindow(h); }
+    else SetTimer(h, 2, 15, nullptr);
+    MSG m;
+    while (GetMessageW(&m, nullptr, 0, 0)) { TranslateMessage(&m); DispatchMessageW(&m); }
+    {
+        std::lock_guard<std::mutex> lk(app.typeMu);
+        app.quitting = true;
+    }
+    app.typeCv.notify_all();
+    app.typeThread.join();
+    if (app.filesThread.joinable()) app.filesThread.join();
+    app.StopSearch();
+    for (auto& j : app.jobs) if (j->th.joinable()) j->th.detach();
+    g_app = nullptr;
+    ExitProcess(0);
+}

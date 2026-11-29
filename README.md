@@ -1,0 +1,85 @@
+# WarpTree
+
+Disk space analyzer for Windows. It reads the NTFS master file table straight from the disk, so a drive with a million files is indexed in under a second. Every view draws only what is visible on screen, so it stays smooth with tens of millions of files.
+
+Six ways to look at a drive: a classic treemap with file types, nested bubbles, a sunburst, a flame graph, an L-tree where folders are branches and files are fruit, and a 3D city where you can drop a bomb on a file (it goes to the Recycle Bin).
+
+![WarpTree in motion](media/warptree-preview.gif)
+
+Full 36-second tour: [media/warptree-promo.mp4](media/warptree-promo.mp4)
+
+![Classic](media/classic.png)
+
+| | |
+|---|---|
+| ![Bubbles](media/bubbles.png) | ![Sunburst](media/sunburst.png) |
+| ![3D City](media/city.png) | ![L-Tree](media/ltree.png) |
+
+Screenshots use the built-in demo drive (`WarpTree.exe --demo`), not real files.
+
+## Speed
+
+Measured on one PC (NVMe drives, 32 threads):
+
+| Drive | Items | WarpTree, MFT | WizTree 4.31 |
+|---|---|---|---|
+| 781 GB SSD | 1.28 million | 0.48 s | 1.42 s |
+| 1.1 TB system drive | 3.43 million | 1.47 s | |
+| 3.5 TB drive | 9.69 million | 4.2 s | |
+| all three at once | 14.4 million | 4.9 s, first drive shown after 1.2 s | |
+
+Frame time on 14.4 million items stays at 1 to 4 ms of CPU in every view. Name search over 12 million files runs on a worker thread while you type: a pass over 1.1 million names takes about 2 to 7 ms, and each further letter searches only inside the previous results.
+
+How it gets there:
+
+- The `$MFT` is read with 16 overlapped 4 MB requests and parsed on the same threads. Unused stretches are skipped using the `$MFT` `$BITMAP`. Large MFTs whose `$DATA` continues in extension records are followed through `$ATTRIBUTE_LIST`.
+- Compressed, sparse and WOF files are counted by their real allocation; hard links appear in every folder but take space once, the way WizTree reports them.
+- When a system volume refuses raw reads, the same bytes are read from `\\.\PhysicalDriveN` at the partition offset. Read only.
+- The index is one flat array of 52-byte nodes with children in CSR form. Totals are summed bottom-up in one pass and children are sorted in parallel.
+- Maps are drawn by the GPU as instanced quads, rings, capsules and boxes. The 3D city keeps 16-byte packed boxes on the GPU, culls them in a compute shader against the frustum and by projected size, and draws the survivors with `DrawInstancedIndirect`, three faces per box.
+- Search keeps a 64-bit signature per file name (characters and character pairs). One AND rejects most files before their names are touched.
+- Without administrator rights it falls back to a parallel directory walk.
+
+## Views
+
+- Classic: tree, file types and a cushion treemap with labels.
+- Bubbles: drives, folders and folders inside folders. Wheel zooms to the cursor, double-click goes inside, Backspace goes up.
+- Tiles: the treemap on the whole window.
+- Sunburst: click a ring to go inside, click the centre to go up.
+- Flame: rows from the top down. Wheel zooms horizontally, drag pans.
+- L-Tree: branch thickness follows the size of the folder (area is kept at every fork), files hang as fruit coloured by type.
+- 3D City: drag orbits around the point under the cursor with inertia, right or middle button pans, wheel zooms into the point, WASD/QE/RF fly. Press B to drop a bomb on the selected file.
+- Files tab: every file by size, search by name, several words, or `*.ext`.
+
+Double-click a file to open it. Del sends to the Recycle Bin, Shift+Del deletes permanently in parallel threads (it never follows junctions or symlinks). The tree and the maps update right away, without a rescan. Right-click shows the Explorer menu.
+
+Russian and English interface (button in the toolbar).
+
+## Build
+
+Visual Studio 2022 C++ tools, then:
+
+```
+build.bat
+build\WarpTree.exe
+```
+
+Run it as administrator for MFT indexing. Without it, use the "Boost (MFT)" button.
+
+Command line for tests and media (no window is shown, focus is not taken):
+
+```
+WarpTree.exe --bench D: [--walk] [--out file]         scanner benchmark
+WarpTree.exe --scan D: --perf                          frame timings into perf.txt
+WarpTree.exe --scan D: --uitest                        drives every view with synthetic input
+WarpTree.exe --demo --lang en --view city --shot a.png --size 1600x900
+WarpTree.exe --promo out.mp4 --lang en --size 1920x1080 (needs ffmpeg in PATH)
+```
+
+## На русском
+
+WarpTree показывает, что занимает место на дисках. Он читает таблицу MFT прямо с диска: миллион файлов индексируется меньше чем за секунду. Есть шесть режимов: классика с treemap и типами файлов, пузыри, солнце, пламя, L-дерево (папки растут ветками, файлы висят плодами) и 3D-город, где на файл можно сбросить бомбу (он уйдёт в корзину). Двойной клик открывает файл, Del удаляет в корзину, Shift+Del удаляет навсегда, дерево обновляется сразу. Язык переключается кнопкой RU/EN.
+
+## License
+
+MIT

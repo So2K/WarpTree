@@ -1,0 +1,9 @@
+build/
+*.obj
+*.pdb
+*.ilk
+*.res
+crash.txt
+perf.txt
+uitest.txt
+deltest.txt
