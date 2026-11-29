@@ -69,7 +69,7 @@ Visual Studio 2022 C++ tools, then:
 
 ```
 build.bat                         the exe only
-powershell -File release.ps1      exe + installer (Inno Setup 6) + zip in buildelease
+powershell -File release.ps1      exe + installer (Inno Setup 6) + zip in build\release
 ```
 
 Run it as administrator for MFT indexing. Without it, use the "Boost (MFT)" button.
