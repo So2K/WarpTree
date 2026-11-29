@@ -2738,6 +2738,27 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int show) {
     int argc = 0;
     wchar_t** argv = CommandLineToArgvW(GetCommandLineW(), &argc);
     for (int i = 1; i < argc; i++) if (wcscmp(argv[i], L"--bench") == 0) return RunBench(argc, argv);
+    // --elevate (used by the Explorer context menu): ask for administrator rights once, like WizTree,
+    // so a drive is indexed from the MFT; if the user declines, carry on with the folder walk.
+    {
+        bool want = false;
+        std::wstring rest;
+        for (int i = 1; i < argc; i++) {
+            std::wstring a = argv[i];
+            if (a == L"--elevate") { want = true; continue; }
+            if (!rest.empty()) rest += L' ';
+            rest += L'"';
+            for (wchar_t c : a) { if (c == L'"') rest += L'\\'; rest += c; }
+            if (!a.empty() && a.back() == L'\\') rest += L'\\';  // keep "D:\" from escaping the closing quote
+            rest += L'"';
+        }
+        if (want && !IsElevated()) {
+            wchar_t exe[MAX_PATH]; GetModuleFileNameW(nullptr, exe, MAX_PATH);
+            SHELLEXECUTEINFOW se{sizeof(se)};
+            se.lpVerb = L"runas"; se.lpFile = exe; se.lpParameters = rest.c_str(); se.nShow = SW_SHOWNORMAL;
+            if (ShellExecuteExW(&se)) return 0;
+        }
+    }
     InstallCrashHandler();
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
@@ -2751,7 +2772,14 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int show) {
     bool hidden = false;
     for (int i = 1; i < argc; i++) {
         std::wstring s = argv[i];
-        if (s == L"--scan") { while (i + 1 < argc && argv[i + 1][0] != L'-') targets.push_back(argv[++i]); }
+        if (s == L"--scan") {
+            while (i + 1 < argc && argv[i + 1][0] != L'-') {
+                std::wstring t = argv[++i];
+                while (!t.empty() && (t.back() == L'"' || t.back() == L' ')) t.pop_back();  // "D:\" arrives as D:" from Explorer
+                if (t.size() == 2 && t[1] == L':') t += L'\\';
+                if (!t.empty()) targets.push_back(t);
+            }
+        }
         else if (s == L"--view" && i + 1 < argc) { std::wstring v = argv[++i]; app.view = v == L"bubbles" ? 1 : v == L"tiles" ? 2 : v == L"sun" ? 3 : v == L"flame" ? 4 : v == L"city" ? 5 : v == L"ltree" ? 6 : 0; }
         else if (s == L"--shot" && i + 1 < argc) { app.shotPath = argv[++i]; hidden = true; }
         else if (s == L"--size" && i + 1 < argc) { swscanf_s(argv[++i], L"%dx%d", &W, &H); }
