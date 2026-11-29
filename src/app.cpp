@@ -6,6 +6,8 @@
 #include <shellapi.h>
 #include <shlobj.h>
 #include <shobjidl.h>
+#include <exdisp.h>
+#include <shldisp.h>
 #include <dwmapi.h>
 #include <shlwapi.h>
 #include <execution>
@@ -15,6 +17,7 @@
 #include <deque>
 #include <condition_variable>
 #include <functional>
+#include <ctime>
 #include <psapi.h>
 #include <cstdio>
 
@@ -26,6 +29,8 @@ extern const wchar_t* g_pcName;
 std::shared_ptr<VolScan> ScanTarget(const std::wstring& target, bool forceWalk, std::atomic<uint64_t>* prog, std::wstring* note, unsigned threads = 0);
 int RunBench(int argc, wchar_t** argv);
 std::shared_ptr<VolScan> MakeDemoScan();
+bool CheckForUpdate(std::wstring& version, std::wstring& url);
+bool DownloadFile(const std::wstring& url, const std::wstring& path);
 struct SearchQuery { std::vector<std::wstring> terms; uint32_t extId = NONE; bool hasExt = false; bool impossible = false; };
 SearchQuery ParseQuery(const Model& m, const std::wstring& q);
 bool QueryRefines(const std::wstring& nq, const std::wstring& oq, const Model& m);
@@ -39,6 +44,8 @@ void InstallCrashHandler();
 #define WM_TYPENAME (WM_APP + 4)
 #define WM_FILESREADY (WM_APP + 5)
 #define WM_SEARCHDONE (WM_APP + 6)
+#define WM_UPDATEINFO (WM_APP + 7)
+#define WM_UPDATEREADY (WM_APP + 8)
 
 // ---------- theme ----------
 static const uint32_t C_BG = 0x17191D, C_PANEL = 0x1E2125, C_HDR = 0x262A30, C_LINE = 0x31353C, C_TEXT = 0xE4E7EB,
@@ -71,7 +78,7 @@ struct TextCache {
 struct Row { uint32_t node; uint16_t depth; };
 struct Btn { D2D1_RECT_F r; int id; };
 
-enum { B_SCAN_ALL = 1, B_FOLDER, B_RESCAN, B_ELEVATE, B_VIEW0, B_VIEW1, B_VIEW2, B_TAB_TREE, B_TAB_FILES, B_UP, B_FIT, B_VIEW3 = 60, B_VIEW4 = 61, B_VIEW5 = 62, B_VIEW6 = 63, B_LANG = 64, B_DRIVE = 100 };
+enum { B_SCAN_ALL = 1, B_FOLDER, B_RESCAN, B_ELEVATE, B_VIEW0, B_VIEW1, B_VIEW2, B_TAB_TREE, B_TAB_FILES, B_UP, B_FIT, B_VIEW3 = 60, B_VIEW4 = 61, B_VIEW5 = 62, B_VIEW6 = 63, B_LANG = 64, B_UPDATE = 65, B_DRIVE = 100 };
 
 struct Job {
     std::wstring target;
@@ -177,6 +184,9 @@ public:
     bool perfMode = false, testRun = false; double renderMs = 0, segWalk = 0, segUi = 0, segPresent = 0;
     void RunPerf();
     bool demoMode = false;
+    std::wstring updVersion, updUrl; bool updBusy = false;
+    void StartUpdateCheck();
+    void InstallUpdate();
     std::wstring promoPath;
     void RunPromo();
     std::function<void()> beforePresent;
@@ -800,13 +810,39 @@ void App::ShowInExplorer(uint32_t node) {
     }
 }
 
+// Runs a file through the desktop Explorer, so it starts unelevated in the user's normal session
+// (Raymond Chen's IShellDispatch2 technique). Store apps such as Photos refuse to start from an elevated process.
+static bool ShellExecuteAsUser(const std::wstring& file, const std::wstring& dir) {
+    ComPtr<IShellWindows> sw;
+    if (FAILED(CoCreateInstance(CLSID_ShellWindows, nullptr, CLSCTX_LOCAL_SERVER, IID_PPV_ARGS(&sw)))) return false;
+    VARIANT loc; VariantInit(&loc); loc.vt = VT_I4; loc.lVal = CSIDL_DESKTOP;
+    VARIANT empty; VariantInit(&empty);
+    long hw = 0;
+    ComPtr<IDispatch> disp;
+    if (sw->FindWindowSW(&loc, &empty, SWC_DESKTOP, &hw, SWFO_NEEDDISPATCH, &disp) != S_OK || !disp) return false;
+    ComPtr<IServiceProvider> sp; ComPtr<IShellBrowser> sb; ComPtr<IShellView> view; ComPtr<IDispatch> bg;
+    ComPtr<IShellFolderViewDual> fv; ComPtr<IDispatch> appd; ComPtr<IShellDispatch2> sd;
+    if (FAILED(disp.As(&sp)) || FAILED(sp->QueryService(SID_STopLevelBrowser, IID_PPV_ARGS(&sb))) || FAILED(sb->QueryActiveShellView(&view)) ||
+        FAILED(view->GetItemObject(SVGIO_BACKGROUND, IID_PPV_ARGS(&bg))) || FAILED(bg.As(&fv)) || FAILED(fv->get_Application(&appd)) || FAILED(appd.As(&sd)))
+        return false;
+    BSTR bf = SysAllocString(file.c_str());
+    VARIANT args; VariantInit(&args);
+    VARIANT vdir; VariantInit(&vdir); vdir.vt = VT_BSTR; vdir.bstrVal = SysAllocString(dir.c_str());
+    VARIANT op; VariantInit(&op);
+    VARIANT show; VariantInit(&show); show.vt = VT_I4; show.lVal = SW_SHOWNORMAL;
+    HRESULT hr = sd->ShellExecute(bf, args, vdir, op, show);
+    SysFreeString(bf); VariantClear(&vdir);
+    return SUCCEEDED(hr);
+}
+
 void App::OpenItem(uint32_t node) {
     if (demoMode || testRun || !shotPath.empty() || perfMode || !model || node == NONE) return;
     if (model->IsDir(node)) { ShowInExplorer(node); return; }
     std::wstring p = model->Path(node);
     std::wstring dir = model->Path(model->n[node].parent);
-    HINSTANCE r = ShellExecuteW(hwnd, nullptr, p.c_str(), nullptr, dir.c_str(), SW_SHOWNORMAL);
-    if ((INT_PTR)r <= 32) { status = T(L"Не удалось открыть: ", L"Could not open: ") + p; Invalidate(); }
+    bool ok = elevated && ShellExecuteAsUser(p, dir);
+    if (!ok) ok = (INT_PTR)ShellExecuteW(hwnd, nullptr, p.c_str(), nullptr, dir.c_str(), SW_SHOWNORMAL) > 32;
+    if (!ok) { status = T(L"Не удалось открыть: ", L"Could not open: ") + p; Invalidate(); }
     else { status = T(L"Открыто: ", L"Opened: ") + p; Invalidate(); }
 }
 
@@ -1060,6 +1096,42 @@ void App::CityKeys() {
     city.keyUp = (dn('R') ? 1 : 0) - (dn('F') ? 1 : 0);
 }
 
+void App::StartUpdateCheck() {
+    if (demoMode || testRun || perfMode || !shotPath.empty() || !promoPath.empty()) return;
+    std::wstring ini = IniPath();
+    if (GetPrivateProfileIntW(L"update", L"enabled", 1, ini.c_str()) == 0) return;
+    wchar_t b[32];
+    GetPrivateProfileStringW(L"update", L"last", L"0", b, 32, ini.c_str());
+    long long last = _wtoi64(b), now = (long long)time(nullptr);
+    if (now - last < 20 * 3600) return;  // about once a day
+    _snwprintf_s(b, _TRUNCATE, L"%lld", now);
+    WritePrivateProfileStringW(L"update", L"last", b, ini.c_str());
+    HWND h = hwnd;
+    std::thread([h] {
+        std::wstring v, u;
+        if (CheckForUpdate(v, u)) PostMessageW(h, WM_UPDATEINFO, 0, (LPARAM)new std::pair<std::wstring, std::wstring>(v, u));
+    }).detach();
+}
+
+void App::InstallUpdate() {
+    if (updBusy || updUrl.empty()) return;
+    std::wstring q = std::wstring(T(L"Скачать и установить WarpTree ", L"Download and install WarpTree ")) + updVersion +
+                     T(L"?\n\nПрограмма закроется и откроется снова уже новой версией.", L"?\n\nThe app will close and reopen as the new version.");
+    if (MessageBoxW(hwnd, q.c_str(), L"WarpTree", MB_YESNO | MB_ICONQUESTION) != IDYES) return;
+    updBusy = true;
+    Invalidate();
+    wchar_t tmp[MAX_PATH]; GetTempPathW(MAX_PATH, tmp);
+    std::wstring dir = std::wstring(tmp) + L"WarpTree-update";
+    CreateDirectoryW(dir.c_str(), nullptr);
+    std::wstring path = dir + L"\\WarpTree-" + updVersion + L"-Setup-x64.exe";
+    std::wstring url = updUrl;
+    HWND h = hwnd;
+    std::thread([h, url, path] {
+        bool ok = DownloadFile(url, path);
+        PostMessageW(h, WM_UPDATEREADY, ok ? 1 : 0, (LPARAM)new std::wstring(path));
+    }).detach();
+}
+
 void App::BombDelete(uint32_t node) {
     if (!model || node == NONE) return;
     std::wstring path = model->Path(node);
@@ -1272,6 +1344,11 @@ void App::DrawToolbar() {
     float rx = std::max(x + 8 * S, rcTool.right - 10 * S - vw * 7 - 6 * S * 7 - (elevated ? 0 : boostW + 6 * S) - 52 * S);
     float save = x;
     x = rx;
+    if (!updVersion.empty()) {
+        float sx = x; x = std::max(save + 8 * S, rx - 118 * S);
+        button(updBusy ? T(L"Скачиваю…", L"Downloading…") : (std::wstring(T(L"⬆ Обновить до ", L"⬆ Update to ")) + updVersion).c_str(), B_UPDATE, true, 112 * S, 0x2E9E5B);
+        x = rx; (void)sx;
+    }
     button(g_en ? L"EN" : L"RU", B_LANG, false, 46 * S);
     if (!elevated) button(compact ? L"⚡ MFT" : T(L"⚡ Ускорить (MFT)", L"⚡ Boost (MFT)"), B_ELEVATE, true, boostW, 0xB07A10);
     button(T(L"Классика", L"Classic"), B_VIEW0, view == 0, vw);
@@ -2289,6 +2366,7 @@ void App::OnMouseDown(float x, float y, bool dbl) {
                 else if (model) for (auto& v : model->vols) StartScan(v.root);
                 break;
             case B_ELEVATE: Elevate(); break;
+            case B_UPDATE: InstallUpdate(); break;
             case B_LANG: {
                 g_en = !g_en;
                 g_pcName = T(L"Этот компьютер", L"This PC");
@@ -2399,21 +2477,22 @@ void App::OnMouseDown(float x, float y, bool dbl) {
                 int h = bub.HitDrawn(x, y);
                 if (h >= 0) {
                     uint32_t n = bub.drawn[h].node;
-                    if (!model->IsDir(n)) n = model->n[n].parent;
-                    bub.FlyTo(*model, n, rcMap);
-                    Reveal(bub.drawn[h].node, false);
+                    Reveal(n, false);
+                    if (!model->IsDir(n)) OpenItem(n);  // a file: open it
+                    else bub.FlyTo(*model, n, rcMap);
                 }
                 drag = 0;
             }
         } else if (view == 6) {
             drag = 15;
-            if (dbl) { int hh = lt.Hit(x, y); if (hh >= 0) { lt.FlyTo(lt.hits[hh].node, rcMap); Reveal(lt.hits[hh].node, false); } drag = 0; }
+            if (dbl) { int hh = lt.Hit(x, y); if (hh >= 0) { uint32_t n = lt.hits[hh].node; Reveal(n, false); if (!model->IsDir(n)) OpenItem(n); else lt.FlyTo(n, rcMap); } drag = 0; }
         } else if (view == 5) {
             drag = (GetKeyState(VK_SHIFT) & 0x8000) ? 14 : 13;  // orbit, or pan with Shift
             if (drag == 13) { city.SetPivot(x, y); city.velYaw = city.velPitch = 0; city.dragging = true; lastDragMove = NowSec(); }
-            if (dbl) { int p = city.Pick(x, y); if (p >= 0) { city.FlyTo(*model, city.boxes[p].node); Reveal(city.boxes[p].node, false); } drag = 0; }
+            if (dbl) { int p = city.Pick(x, y); if (p >= 0) { uint32_t n = city.boxes[p].node; Reveal(n, false); if (!model->IsDir(n)) OpenItem(n); else city.FlyTo(*model, n); } drag = 0; }
         } else if (view >= 3) {
             drag = view == 4 ? 11 : 12;  // flame pans horizontally; sunburst clicks
+            if (dbl) { int hh = sv.Hit(x, y); if (hh >= 0 && !model->IsDir(sv.hits[hh].node)) { OpenItem(sv.hits[hh].node); drag = 0; } }
         } else {
             int h = tm.Hit(x, y);
             if (h >= 0) {
@@ -2734,6 +2813,22 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_DELDONE: if (a) a->OnDeleteDone((DelResult*)lp); return 0;
     case WM_TYPENAME: if (a) a->Invalidate(); return 0;
     case WM_SEARCHDONE: if (a) a->OnSearchDone(); return 0;
+    case WM_UPDATEINFO: if (a) { auto* p = (std::pair<std::wstring, std::wstring>*)lp; a->updVersion = p->first; a->updUrl = p->second; delete p; a->Invalidate(); } return 0;
+    case WM_UPDATEREADY:
+        if (a) {
+            auto* p = (std::wstring*)lp;
+            std::wstring setup = *p; delete p;
+            a->updBusy = false;
+            if (wp) {
+                // run the installer silently; it relaunches WarpTree when it is done
+                SHELLEXECUTEINFOW se{sizeof(se)};
+                se.lpFile = setup.c_str(); se.lpParameters = L"/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /SP-"; se.nShow = SW_SHOWNORMAL;
+                if (ShellExecuteExW(&se)) { a->SaveSettings(); DestroyWindow(h); return 0; }
+            }
+            a->status = T(L"Не удалось скачать обновление", L"Could not download the update");
+            a->Invalidate();
+        }
+        return 0;
     case WM_FILESREADY: if (a) a->OnFilesReady((std::pair<uint64_t, std::vector<uint32_t>>*)lp); return 0;
     case WM_GETMINMAXINFO: ((MINMAXINFO*)lp)->ptMinTrackSize = {800, 500}; return 0;
     case WM_CLOSE: if (a) a->SaveSettings(); DestroyWindow(h); return 0;
@@ -2746,6 +2841,23 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int show) {
     int argc = 0;
     wchar_t** argv = CommandLineToArgvW(GetCommandLineW(), &argc);
     for (int i = 1; i < argc; i++) if (wcscmp(argv[i], L"--bench") == 0) return RunBench(argc, argv);
+    for (int i = 1; i < argc; i++) if (wcscmp(argv[i], L"--check-update") == 0) {
+        std::wstring v, u; bool newer = CheckForUpdate(v, u);
+        wchar_t exe[MAX_PATH]; GetModuleFileNameW(nullptr, exe, MAX_PATH);
+        std::wstring p = exe; p = p.substr(0, p.find_last_of(L'\\') + 1) + L"updcheck.txt";
+        FILE* f = nullptr; _wfopen_s(&f, p.c_str(), L"w, ccs=UTF-8");
+        if (f) { fwprintf(f, L"current %s newer %d version %s url %s\n", WT_VERSION_W, (int)newer, v.c_str(), u.c_str()); fclose(f); }
+        if (newer && i + 1 < argc && wcscmp(argv[i + 1], L"--download") == 0) {
+            wchar_t tmp[MAX_PATH]; GetTempPathW(MAX_PATH, tmp);
+            std::wstring d = std::wstring(tmp) + L"WarpTree-update-test.exe";
+            bool ok = DownloadFile(u, d);
+            WIN32_FILE_ATTRIBUTE_DATA fa{}; GetFileAttributesExW(d.c_str(), GetFileExInfoStandard, &fa);
+            _wfopen_s(&f, p.c_str(), L"a, ccs=UTF-8");
+            if (f) { fwprintf(f, L"download %d bytes %lu\n", (int)ok, fa.nFileSizeLow); fclose(f); }
+            DeleteFileW(d.c_str());
+        }
+        return 0;
+    }
     // --elevate (used by the Explorer context menu): ask for administrator rights once, like WizTree,
     // so a drive is indexed from the MFT; if the user declines, carry on with the folder walk.
     {
@@ -2810,7 +2922,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int show) {
     wc.lpszClassName = L"WarpTreeMain";
     RegisterClassExW(&wc);
     DWORD ex = hidden ? (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE) : 0;
-    HWND h = CreateWindowExW(ex, wc.lpszClassName, app.elevated ? T(L"WarpTree  (администратор · MFT)", L"WarpTree  (administrator · MFT)") : L"WarpTree", WS_OVERLAPPEDWINDOW,
+    HWND h = CreateWindowExW(ex, wc.lpszClassName, app.elevated ? T(L"WarpTree " WT_VERSION_W L"  (администратор · MFT)", L"WarpTree " WT_VERSION_W L"  (administrator · MFT)") : L"WarpTree " WT_VERSION_W, WS_OVERLAPPEDWINDOW,
                              hidden ? -32000 : CW_USEDEFAULT, hidden ? -32000 : CW_USEDEFAULT, W, H, nullptr, nullptr, inst, nullptr);
     app.hwnd = h;
     BOOL dark = TRUE;
@@ -2853,7 +2965,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int show) {
     }
     for (auto& t : targets) app.StartScan(t);
     if (app.demoMode) { app.pendingScans.push_back(MakeDemoScan()); app.lastStat = T(L"X:\\ демо-диск", L"X:\\ demo drive"); app.RequestBuild(); }
-    if (!hidden) { ShowWindow(h, show); UpdateWindow(h); }
+    if (!hidden) { ShowWindow(h, show); UpdateWindow(h); app.StartUpdateCheck(); }
     else SetTimer(h, 2, 15, nullptr);
     MSG m;
     while (GetMessageW(&m, nullptr, 0, 0)) { TranslateMessage(&m); DispatchMessageW(&m); }

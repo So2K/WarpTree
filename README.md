@@ -55,13 +55,21 @@ Double-click a file to open it. Del sends to the Recycle Bin, Shift+Del deletes 
 
 Russian and English interface (button in the toolbar).
 
+## Install
+
+Download `WarpTree-x.y.z-Setup-x64.exe` from [Releases](https://github.com/So2K/WarpTree/releases) and run it. It installs for the current user (no administrator rights needed), adds Start menu and desktop shortcuts and a "WarpTree" entry to the Explorer menu of folders and drives. WarpTree asks for administrator rights when it starts, which it needs to read the MFT.
+
+Updates: about once a day WarpTree asks GitHub for the latest release (an anonymous request, nothing about you is sent). When there is a newer one, an "Update" button appears in the toolbar; it downloads the installer, installs it silently and restarts the app. Set `enabled=0` under `[update]` in `%LOCALAPPDATA%\WarpTree\warptree.ini` to turn this off.
+
+A portable zip with just `WarpTree.exe` is attached to every release as well.
+
 ## Build
 
 Visual Studio 2022 C++ tools, then:
 
 ```
-build.bat
-build\WarpTree.exe
+build.bat                         the exe only
+powershell -File release.ps1      exe + installer (Inno Setup 6) + zip in buildelease
 ```
 
 Run it as administrator for MFT indexing. Without it, use the "Boost (MFT)" button.
