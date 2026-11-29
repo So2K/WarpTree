@@ -32,7 +32,7 @@ private:
               double rootAlloc, double s0, double s1, D2D1_RECT_F vp, uint32_t hover, uint32_t sel);
     struct Kid { uint32_t node; double w; };
     void Fork(const Model& m, uint32_t owner, Kid* kids, int n, double px, double py, double ang, double len, double width, int depth,
-              double rootAlloc, D2D1_RECT_F vp, uint32_t hover, uint32_t sel);
+              double rootAlloc, double parentR, D2D1_RECT_F vp, uint32_t hover, uint32_t sel);
     float S = 1;
     double cx = 0, cy = 0;
 };

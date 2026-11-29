@@ -1,5 +1,6 @@
 #include "ltree.h"
 #include <cmath>
+#include <algorithm>
 
 static inline double Hash01(uint32_t x) {
     x ^= x >> 16; x *= 0x7feb352d; x ^= x >> 15; x *= 0x846ca68b; x ^= x >> 16;
@@ -48,7 +49,9 @@ void LTree::Frame(const Model& m, D2D1_RECT_F vp, uint32_t hover, uint32_t sel, 
     segs.clear(); fruits.clear(); hits.clear(); labels.clear(); placed.clear();
     if (root == NONE || !m.n[root].alloc) return;
     cx = (vp.left + vp.right) / 2; cy = (vp.top + vp.bottom) / 2;
-    Grow(m, root, 0, 0, 0, 1.35, 0.16, 0, (double)m.n[root].alloc, -1.85, 1.85, vp, hover, sel);
+    Grow(m, root, 0, 0, 0, 1.35, 0.16, 0, (double)m.n[root].alloc, 1e9, 0, vp, hover, sel);
+    // parents last: a thicker bough's round end then covers the bases of its children, so forks read as one knot
+    std::reverse(segs.begin(), segs.end());
     std::sort(labels.begin(), labels.end(), [](const Label& a, const Label& b) { return a.size > b.size; });
     if (labels.size() > 300) labels.resize(300);
 }
@@ -70,7 +73,7 @@ void LTree::Grow(const Model& m, uint32_t node, double px, double py, double ang
     if (n.flags & NF_PENDING) bark = 0x303030;
     SegInst sg{};
     sg.x0 = (float)spx; sg.y0 = (float)spy; sg.x1 = (float)sx; sg.y1 = (float)sy;
-    sg.r0 = (float)std::max(0.45, sw * 0.5); sg.r1 = (float)std::max(0.40, sw * 0.40);
+    sg.r0 = (float)std::min(std::max(0.45, sw * 0.5), s0); sg.r1 = (float)std::max(0.40, sg.r0 * 0.86);
     sg.color = bark; sg.flags = (node == sel && depth > 0 ? 16 : 0) | (node == hover && depth > 0 ? 32 : 0);
     segs.push_back(sg);
     hits.push_back({node, sg.x0, sg.y0, sg.x1, sg.y1, std::max(sg.r0, 3.f), false});
@@ -97,7 +100,7 @@ void LTree::Grow(const Model& m, uint32_t node, double px, double py, double ang
         if (!m.Live(c) || !m.n[c].alloc || !(m.n[c].flags & NF_DIR)) continue;
         kids[cnt++] = {c, (double)m.n[c].alloc};
     }
-    if (cnt > 0) Fork(m, node, kids, cnt, ex, ey, ang, len * 0.78, width, depth, rootAlloc, vp, hover, sel);
+    if (cnt > 0) Fork(m, node, kids, cnt, ex, ey, ang, len * 0.78, width, depth, rootAlloc, sg.r1, vp, hover, sel);
     // fruit: the biggest files of this folder hang around the tip, radius by size
     int fi = 0;
     const double golden = 2.399963229728653;
@@ -124,8 +127,8 @@ void LTree::Grow(const Model& m, uint32_t node, double px, double py, double ang
 }
 
 void LTree::Fork(const Model& m, uint32_t owner, Kid* kids, int n, double px, double py, double ang, double len, double width, int depth,
-                 double rootAlloc, D2D1_RECT_F vp, uint32_t hover, uint32_t sel) {
-    if (n == 1) { Grow(m, kids[0].node, px, py, ang, len, width * std::sqrt(kids[0].w / std::max(1.0, (double)m.n[owner].alloc)), depth + 1, rootAlloc, 0, 0, vp, hover, sel); return; }
+                 double rootAlloc, double parentR, D2D1_RECT_F vp, uint32_t hover, uint32_t sel) {
+    if (n == 1) { Grow(m, kids[0].node, px, py, ang, len, width * std::sqrt(kids[0].w / std::max(1.0, (double)m.n[owner].alloc)), depth + 1, rootAlloc, parentR, 0, vp, hover, sel); return; }
     if (segs.size() + fruits.size() > 300000 || depth > 90) return;
     if (len * camS < 1.2) return;
     double sx = (px - camX) * camS + cx, sy = (py - camY) * camS + cy, reach = len * 4.6 * camS + 8;
@@ -144,15 +147,15 @@ void LTree::Fork(const Model& m, uint32_t owner, Kid* kids, int n, double px, do
         double l2 = len * (0.86 + 0.14 * frac);
         double w2 = width * std::sqrt(gw / ownerAlloc);
         double ex = px + std::sin(a2) * l2, ey = py - std::cos(a2) * l2;
-        if (gn == 1) { Grow(m, g[0].node, px, py, a2, l2, w2, depth + 1, rootAlloc, 0, 0, vp, hover, sel); return; }
+        if (gn == 1) { Grow(m, g[0].node, px, py, a2, l2, w2, depth + 1, rootAlloc, parentR, 0, vp, hover, sel); return; }
         SegInst sg{};
         sg.x0 = (float)sx; sg.y0 = (float)sy;
         sg.x1 = (float)((ex - camX) * camS + cx); sg.y1 = (float)((ey - camY) * camS + cy);
-        sg.r0 = (float)std::max(0.45, w2 * camS * 0.5); sg.r1 = (float)std::max(0.40, w2 * camS * 0.42);
+        sg.r0 = (float)std::min(std::max(0.45, w2 * camS * 0.5), parentR); sg.r1 = (float)std::max(0.40, sg.r0 * 0.88);
         sg.color = col; sg.flags = 0;
         segs.push_back(sg);
         hits.push_back({owner, sg.x0, sg.y0, sg.x1, sg.y1, std::max(sg.r0, 3.f), false});
-        Fork(m, owner, g, gn, ex, ey, a2, l2 * 0.80, width, depth + 1, rootAlloc, vp, hover, sel);
+        Fork(m, owner, g, gn, ex, ey, a2, l2 * 0.80, width, depth + 1, rootAlloc, sg.r1, vp, hover, sel);
     };
     side(L, nl, wl, -1);
     side(R, nr, wr, +1);

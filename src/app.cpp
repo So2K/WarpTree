@@ -519,7 +519,7 @@ void App::OnModel(Model* nm) {
     if (!delTestRoot.empty() && jobs.empty() && !pendingBuild) { RunDelTest(); return; }
     if (!flyPath.empty() && jobs.empty()) {
         uint32_t f = FindByPath(flyPath);
-        if (f != NONE) { Layout(); if (!bub.fitted) bub.FitAll(rcMap, true); Reveal(f, true); if (view >= 3) { sv.v0 = sv.t0; sv.v1 = sv.t1; sv.vd = sv.td; } }
+        if (f != NONE) { Layout(); if (!bub.fitted) bub.FitAll(rcMap, true); if (view == 6) { Render(); } Reveal(f, true); if (view == 6) { lt.camS = lt.tS; lt.camX = lt.tX; lt.camY = lt.tY; } if (view >= 3) { sv.v0 = sv.t0; sv.v1 = sv.t1; sv.vd = sv.td; } }
         flyPath.clear();
     }
     building = false;
@@ -1226,10 +1226,17 @@ void App::DrawToolbar() {
         btns.push_back({r, id});
         x += w + 6 * S;
     };
+    // budget: everything must fit in one row, so chips and the boost button shrink on narrow windows
+    float total = rcTool.right - rcTool.left;
+    float needRight = 7 * (64 + 6) * S + 52 * S + 20 * S;
+    float leftButtons = (84 + 70 + 76 + 18 + 12) * S;
+    bool compact = total - x - needRight - leftButtons - (elevated ? 0 : 170 * S) - drives.size() * 124 * S < 0;
+    float boostW = elevated ? 0 : (compact ? 86 * S : 164 * S);
+    float chipW = std::clamp((total - x - needRight - leftButtons - boostW - 12 * S) / std::max<size_t>(1, drives.size()) - 6 * S, 64 * S, 118 * S);
     // drive chips
     for (size_t i = 0; i < drives.size(); i++) {
         auto& d = drives[i];
-        float w = 118 * S;
+        float w = chipW;
         D2D1_RECT_F r = RC(x, y0, x + w, y1);
         bool hot = In(r, mx, my);
         bool scanned = false, scanning = false;
@@ -1258,14 +1265,15 @@ void App::DrawToolbar() {
     button(T(L"Папка…", L"Folder…"), B_FOLDER, false, 70 * S);
     button(T(L"Обновить", L"Refresh"), B_RESCAN, false, 76 * S);
     // view tabs on the right
-    float vw = 92 * S;
-    float rx = rcTool.right - 10 * S - vw * 7 - 36 * S;
-    if (!elevated) rx -= 170 * S;
-    rx -= 52 * S;
+    // right group: language, boost, 7 views; the view buttons shrink to whatever room the left group leaves
+    float fixedW = 52 * S + (elevated ? 0 : boostW + 6 * S) + 7 * 6 * S + 10 * S;
+    float room = rcTool.right - x - 12 * S - fixedW;
+    float vw = std::clamp(room / 7, 58 * S, 92 * S);
+    float rx = std::max(x + 8 * S, rcTool.right - 10 * S - vw * 7 - 6 * S * 7 - (elevated ? 0 : boostW + 6 * S) - 52 * S);
     float save = x;
     x = rx;
     button(g_en ? L"EN" : L"RU", B_LANG, false, 46 * S);
-    if (!elevated) button(T(L"⚡ Ускорить (MFT)", L"⚡ Boost (MFT)"), B_ELEVATE, true, 164 * S, 0xB07A10);
+    if (!elevated) button(compact ? L"⚡ MFT" : T(L"⚡ Ускорить (MFT)", L"⚡ Boost (MFT)"), B_ELEVATE, true, boostW, 0xB07A10);
     button(T(L"Классика", L"Classic"), B_VIEW0, view == 0, vw);
     button(T(L"Пузыри", L"Bubbles"), B_VIEW1, view == 1, vw);
     button(T(L"Плитки", L"Tiles"), B_VIEW2, view == 2, vw);
