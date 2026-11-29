@@ -1101,6 +1101,16 @@ void App::CityKeys() {
 
 void App::StartUpdateCheck() {
     if (demoMode || testRun || perfMode || !shotPath.empty() || !promoPath.empty()) return;
+    {   // installers left over from an earlier update
+        wchar_t tmp[MAX_PATH]; GetTempPathW(MAX_PATH, tmp);
+        std::wstring dir = std::wstring(tmp) + L"WarpTree-update";
+        WIN32_FIND_DATAW fd; HANDLE fh = FindFirstFileW((dir + L"\WarpTree-*-Setup-x64.exe").c_str(), &fd);
+        if (fh != INVALID_HANDLE_VALUE) {
+            do DeleteFileW((dir + L"\\" + fd.cFileName).c_str()); while (FindNextFileW(fh, &fd));
+            FindClose(fh);
+        }
+        RemoveDirectoryW(dir.c_str());
+    }
     std::wstring ini = IniPath();
     if (GetPrivateProfileIntW(L"update", L"enabled", 1, ini.c_str()) == 0) return;
     wchar_t b[32];
