@@ -1,7 +1,7 @@
 #pragma once
 #include "views.h"
 
-// "L-дерево": the folder tree grown as a plant. Trunk = root, boughs = folders (cross-section area
+// "L-дерево": the folder tree grown as a fractal plant whose tips form a dome. Trunk = root, boughs = folders (cross-section area
 // conserved at every fork, da Vinci's rule), fruits = files coloured by type. Laid out on the fly
 // each frame from the root, deterministic per node, and only where it is visible on screen.
 class LTree {
@@ -29,6 +29,9 @@ public:
 
 private:
     void Grow(const Model& m, uint32_t node, double px, double py, double ang, double len, double width, int depth,
+              double rootAlloc, double s0, double s1, D2D1_RECT_F vp, uint32_t hover, uint32_t sel);
+    struct Kid { uint32_t node; double w; };
+    void Fork(const Model& m, uint32_t owner, Kid* kids, int n, double px, double py, double ang, double len, double width, int depth,
               double rootAlloc, D2D1_RECT_F vp, uint32_t hover, uint32_t sel);
     float S = 1;
     double cx = 0, cy = 0;
