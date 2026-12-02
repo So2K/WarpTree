@@ -2917,7 +2917,6 @@ void App::OnMouseDown(float x, float y, bool dbl) {
 }
 
 void App::OnMouseUp(float x, float y) {
-    ReleaseCapture();
     if (drag == 5 && !panMoved && model) {
         int h = bub.HitDrawn(x, y);
         if (h >= 0) Reveal(bub.drawn[h].node, false);
@@ -2946,6 +2945,7 @@ void App::OnMouseUp(float x, float y) {
     }
     if (drag >= 1 && drag <= 3) SaveSettings();
     drag = 0;
+    ReleaseCapture();
     Invalidate();
 }
 

@@ -4,8 +4,14 @@
 #include <cmath>
 #include <filesystem>
 
-static HWND WINAPI TestCapture(HWND) { return nullptr; }
-static BOOL WINAPI TestRelease() { return TRUE; }
+static LRESULT CALLBACK WndProc(HWND, UINT, WPARAM, LPARAM);
+static HWND captured = nullptr;
+static HWND WINAPI TestCapture(HWND h) { HWND old = captured; captured = h; return old; }
+static BOOL WINAPI TestRelease() {
+    HWND old = captured; captured = nullptr;
+    if (old) WndProc(old, WM_CAPTURECHANGED, 0, 0);
+    return TRUE;
+}
 static SHORT WINAPI TestKey(int) { return 0; }
 static HCURSOR WINAPI TestCursor(HCURSOR) { return nullptr; }
 #define SetCapture TestCapture
@@ -53,6 +59,7 @@ int main() {
     CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
     const HWND previousForeground = GetForegroundWindow();
     App app;
+    g_app = &app;
     app.testRun = true; app.demoMode = true;
     app.hwnd = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, L"STATIC", L"WarpTree selection fixture", WS_OVERLAPPED, -32000, -32000, 1100, 700, nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
     if (!app.hwnd) return 2;
@@ -90,6 +97,11 @@ int main() {
     app.OnMouseMove(720, 250);
     app.OnMouseUp(720, 250);
     Check(app.sel == sibling, "bubble drag pans without selecting a different file");
+    app.OnMouseDown(700,250,false);
+    captured=nullptr;
+    WndProc(app.hwnd,WM_CAPTURECHANGED,0,(LPARAM)reinterpret_cast<HWND>(1));
+    app.OnMouseUp(700,250);
+    Check(app.sel==sibling && app.drag==0,"unexpected capture loss still cancels a pending bubble click");
 
     app.leftTab = 0;
     app.Reveal(target, false);
@@ -184,6 +196,7 @@ int main() {
     app.OnMouseDown(700, 250, true); app.OnMouseUp(700, 250);
     Check(app.sel == parent && app.bub.focus == parent, "folder double click retains existing map navigation");
     Check(GetForegroundWindow() == previousForeground, "hidden synthetic handler test leaves foreground unchanged");
+    g_app = nullptr;
     DestroyWindow(app.hwnd);
     CoUninitialize();
     std::printf("%d checks, %d failures\n", checks, failures);

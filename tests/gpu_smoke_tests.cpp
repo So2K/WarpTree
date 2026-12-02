@@ -2,8 +2,14 @@
 #include "../src/views.h"
 #include <cstdio>
 #include <filesystem>
-static HWND WINAPI TestCapture(HWND) { return nullptr; }
-static BOOL WINAPI TestRelease() { return TRUE; }
+static LRESULT CALLBACK WndProc(HWND, UINT, WPARAM, LPARAM);
+static HWND captured = nullptr;
+static HWND WINAPI TestCapture(HWND h) { HWND old = captured; captured = h; return old; }
+static BOOL WINAPI TestRelease() {
+    HWND old = captured; captured = nullptr;
+    if (old) WndProc(old, WM_CAPTURECHANGED, 0, 0);
+    return TRUE;
+}
 static SHORT WINAPI TestKey(int) { return 0; }
 static HCURSOR WINAPI TestCursor(HCURSOR) { return nullptr; }
 #define SetCapture TestCapture
@@ -29,6 +35,7 @@ int main() {
     int checks = 0, failures = 0;
     auto check = [&](bool ok, const char* label) { ++checks; if (!ok) ++failures; std::printf("%s %s\n", ok ? "PASS" : "FAIL", label); };
     App app;
+    g_app = &app;
     app.testRun = app.demoMode = app.elevated = true;
     app.fixedDt = 1e-12;
     g_en = true; g_pcName = L"This PC";
@@ -65,6 +72,20 @@ int main() {
         char label[128];sprintf_s(label,"actual GPU view %d renders nonempty geometry and pixel readback (%zu instances)",view,instances);
         check(ok && instances>0 && colors.size()>8,label);
     }
+    app.view=1;app.sel=app.hover=NONE;app.leftTab=0;render();
+    uint32_t bubbleTarget=NONE;float bubbleX=0,bubbleY=0;
+    for(const auto& d:app.bub.drawn) {
+        if(d.kind!=1 || d.r<8 || d.x<app.rcMap.left+5 || d.x>app.rcMap.right-5 || d.y<app.rcMap.top+5 || d.y>app.rcMap.bottom-5)continue;
+        const int hit=app.bub.HitDrawn(d.x,d.y);
+        if(hit>=0 && app.bub.drawn[hit].node==d.node){bubbleTarget=d.node;bubbleX=d.x;bubbleY=d.y;break;}
+    }
+    check(bubbleTarget!=NONE,"actual GPU bubble geometry contains an unoccluded selectable file");
+    if(bubbleTarget!=NONE) {
+        app.OnMouseMove(bubbleX,bubbleY);app.OnMouseDown(bubbleX,bubbleY,false);render();
+        app.OnMouseUp(bubbleX,bubbleY);render(L"bubble-single-click-selected.png");
+        const int row=app.RowOf(bubbleTarget);
+        check(app.sel==bubbleTarget && row>=app.treeTop && row<app.treeTop+app.VisibleRows(),"GPU bubble click survives synchronous capture-loss notification and reveals left tree file");
+    }
     app.view=5; app.sel=app.hover=NONE; render();
     float x=0,y=0; int picked=-1;
     const float centre=(app.rcMap.left+app.rcMap.right)/2;
@@ -93,7 +114,7 @@ int main() {
         app.OnMouseUp(x+35,y+18);
     }
     check(GetForegroundWindow()==foreground && !IsWindowVisible(app.hwnd),"GPU verification remains hidden and leaves foreground unchanged");
-    app.beforePresent=nullptr;DestroyWindow(app.hwnd);CoUninitialize();
+    app.beforePresent=nullptr;g_app=nullptr;DestroyWindow(app.hwnd);CoUninitialize();
     std::printf("%d checks, %d failures\n",checks,failures);
     return failures?1:0;
 }
