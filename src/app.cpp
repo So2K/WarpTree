@@ -50,6 +50,9 @@ static bool Gone(const std::wstring& path);
 #define WM_UPDATEINFO (WM_APP + 7)
 #define WM_UPDATEREADY (WM_APP + 8)
 #define WM_DISKREFRESH (WM_APP + 9)
+#define WM_PATHCHECK (WM_APP + 10)
+struct PathCheck { std::wstring path; DWORD attributes; uint64_t generation; };
+static LRESULT CALLBACK PathEditProc(HWND, UINT, WPARAM, LPARAM);
 
 // ---------- theme ----------
 static const uint32_t C_BG = 0x0C0E12, C_PANEL = 0x14171D, C_HDR = 0x14171D, C_LINE = 0x232933, C_TEXT = 0xE7EAF0,
@@ -144,6 +147,16 @@ public:
     std::vector<Row> rows;
     std::vector<uint8_t> expanded;
     uint32_t sel = NONE, hover = NONE;
+    std::unordered_set<uint32_t> picked;
+    uint32_t selectionAnchor = NONE;
+    HWND pathEdit = nullptr;
+    HFONT pathFont = nullptr;
+    float pathFontScale = 0;
+    WNDPROC oldPathProc = nullptr;
+    std::wstring shownPath;
+    uint64_t navigationGeneration = 0;
+    std::deque<std::pair<std::wstring, bool>> deleteQueue;
+    bool batchDeleteApproved = false;
     int treeTop = 0, typeTop = 0, fileTop = 0;
     int sortCol = 3; bool sortDesc = true;
     float colW[9] = {360, 96, 84, 84, 76, 76, 68, 132, 64};
@@ -250,6 +263,14 @@ public:
     int RowOf(uint32_t node) const;
     uint32_t FindByPath(const std::wstring& p) const;
     void SelectRow(int r);
+    bool Selected(uint32_t node) const { return node == sel || picked.contains(node); }
+    void SelectRange(int row, bool extend, bool toggle = false);
+    std::vector<uint32_t> SelectionRoots() const;
+    void DeleteSelection(bool permanent);
+    void NextDelete();
+    void EditPath();
+    void NavigatePath(std::wstring path);
+    void OnPathCheck(PathCheck* result);
     void EnsureVisible(int r);
     int VisibleRows() const;
     uint32_t MapRoot() const;
@@ -426,6 +447,8 @@ void App::CancelWork() {
     if (buildCancel) *buildCancel = true;
     pendingBuild = false;
     pendingScans.clear();
+    ++navigationGeneration;
+    deleteQueue.clear();
     filesCancel = true;
     ++filesGeneration;
     ++searchGen;
@@ -520,7 +543,8 @@ void App::BackgroundTick() {
     for (auto& r : deletes) OnDeleteDone(r.release());
     if (pendingModel) OnModel(pendingModel.release());
     if (!building) OnDiskRefresh();
-    if (!pendingModel && pendingDeleteResults.empty() && !building && filesDone.load() && diskChanges.rescanRoots.empty() && deferredDeletes.empty()) KillTimer(hwnd, 3);
+    if (!pendingDeletes && !deleteQueue.empty() && !building) NextDelete();
+    if (!pendingModel && pendingDeleteResults.empty() && !building && filesDone.load() && diskChanges.rescanRoots.empty() && deferredDeletes.empty() && deleteQueue.empty()) KillTimer(hwnd, 3);
 }
 
 // ================= scanning =================
@@ -599,7 +623,8 @@ void App::RequestBuild() {
 
 uint32_t App::FindByPath(const std::wstring& p) const {
     if (!model || p.empty()) return NONE;
-    for (auto& v : model->vols) {
+    for (auto it = model->vols.rbegin(); it != model->vols.rend(); ++it) {
+        const auto& v = *it;
         const std::wstring& r = v.root;
         if (p.size() < r.size() && !(p.size() + 1 == r.size() && r.back() == L'\\')) continue;
         if (_wcsnicmp(p.c_str(), r.c_str(), std::min(p.size(), r.size() - (r.back() == L'\\' ? 1 : 0))) != 0) continue;
@@ -652,6 +677,7 @@ void App::OnModel(Model* nm) {
     StopSearch();
     doneQuery.clear();
     model = std::move(incoming);
+    picked.clear(); selectionAnchor = NONE;
     modelGen++; modelVer++;
     expanded.assign(model->n.size(), 0);
     for (auto& p : expPaths) { uint32_t i = FindByPath(p); if (i != NONE) expanded[i] = 1; }
@@ -794,6 +820,7 @@ void App::EnsureVisible(int r) {
 
 void App::Reveal(uint32_t node, bool fly) {
     if (!model || node == NONE) return;
+    picked.clear(); selectionAnchor = node;
     bool changed = false;
     for (uint32_t p = model->n[node].parent; p != NONE && p != 0; p = model->n[p].parent) {
         if (!expanded[p]) { expanded[p] = 1; changed = true; }
@@ -823,22 +850,81 @@ void App::Reveal(uint32_t node, bool fly) {
 }
 
 void App::SelectRow(int r) {
-    if (leftTab == 0) {
-        if (rows.empty()) return;
-        r = std::clamp(r, 0, (int)rows.size() - 1);
-        sel = rows[r].node;
-        EnsureVisible(r);
-    } else {
-        if (fileRows.empty()) return;
-        r = std::clamp(r, 0, (int)fileRows.size() - 1);
-        fileSel = r; sel = fileRows[r];
-        EnsureVisible(r);
-    }
+    SelectRange(r, (GetKeyState(VK_SHIFT) & 0x8000) != 0, (GetKeyState(VK_CONTROL) & 0x8000) != 0);
+}
+
+void App::SelectRange(int r, bool extend, bool toggle) {
+    const int count = leftTab == 0 ? (int)rows.size() : (int)fileRows.size();
+    if (!count || !model) return;
+    r = std::clamp(r, 0, count - 1);
+    auto nodeAt = [&](int i) { return leftTab == 0 ? rows[i].node : fileRows[i]; };
+    const uint32_t target = nodeAt(r);
+    if (extend) {
+        int anchor = -1;
+        for (int i = 0; i < count; ++i) if (nodeAt(i) == selectionAnchor) { anchor = i; break; }
+        if (anchor < 0) { anchor = r; selectionAnchor = target; }
+        if (!toggle) picked.clear();
+        for (int i = std::min(anchor, r); i <= std::max(anchor, r); ++i) picked.insert(nodeAt(i));
+    } else if (toggle) {
+        if (picked.empty() && sel != NONE) picked.insert(sel);
+        if (!picked.erase(target)) picked.insert(target);
+        selectionAnchor = target;
+    } else { picked.clear(); picked.insert(target); selectionAnchor = target; }
+    sel = toggle && !extend && !picked.contains(target) ? (picked.empty() ? NONE : *picked.begin()) : target;
+    if (leftTab == 1) fileSel = r;
+    EnsureVisible(r);
     Invalidate();
 }
 
+std::vector<uint32_t> App::SelectionRoots() const {
+    std::vector<uint32_t> roots;
+    if (!model) return roots;
+    const auto active = picked.empty() ? std::unordered_set<uint32_t>{sel} : picked;
+    for (uint32_t i : active) {
+        if (i == NONE || i == 0 || !model->Live(i) || (model->n[i].flags & NF_VOLROOT)) continue;
+        bool covered = false;
+        for (uint32_t p = model->n[i].parent; p != NONE && p != 0; p = model->n[p].parent)
+            if (active.contains(p) && !(model->n[p].flags & NF_VOLROOT)) { covered = true; break; }
+        if (!covered) roots.push_back(i);
+    }
+    return roots;
+}
+
+void App::DeleteSelection(bool permanent) {
+    if (demoMode) { status = T(L"Демо-режим: удаление выключено", L"Demo mode: delete is disabled"); Invalidate(); return; }
+    auto roots = SelectionRoots();
+    if (roots.empty()) return;
+    if (roots.size() == 1) { Delete(roots[0], permanent); return; }
+    if (building || !filesDone.load() || pendingDeletes || !deleteQueue.empty()) {
+        status = T(L"Дождитесь текущей операции", L"Wait for the current operation"); Invalidate(); return;
+    }
+    std::vector<std::wstring> paths;
+    uint64_t bytes = 0;
+    for (uint32_t i : roots) { paths.push_back(model->Path(i)); bytes += model->n[i].alloc; }
+    const std::wstring question = T(L"Выбрано объектов: ", L"Selected items: ") + FormatCount(paths.size()) +
+        L"\n" + FormatSize(bytes) + L"\n\n" + (permanent ? T(L"Удалить НАВСЕГДА, без корзины?", L"Delete PERMANENTLY, bypassing the Recycle Bin?") : T(L"Переместить в корзину?", L"Move to the Recycle Bin?"));
+    if (MessageBoxW(hwnd, question.c_str(), L"WarpTree", MB_YESNO | MB_DEFBUTTON2 | MB_ICONWARNING) != IDYES) return;
+    for (auto& path : paths) deleteQueue.emplace_back(std::move(path), permanent);
+    SetTimer(hwnd, 3, 30, nullptr);
+    NextDelete();
+}
+
+void App::NextDelete() {
+    if (building || !filesDone.load() || pendingDeletes) return;
+    while (!deleteQueue.empty()) {
+        auto request = std::move(deleteQueue.front()); deleteQueue.pop_front();
+        uint32_t i = FindByPath(request.first);
+        if (i == NONE || _wcsicmp(model->Path(i).c_str(), request.first.c_str()) != 0) continue;
+        const uint32_t before = pendingDeletes;
+        batchDeleteApproved = true;
+        Delete(i, request.second);
+        batchDeleteApproved = false;
+        if (pendingDeletes > before) return;
+    }
+}
+
 // ================= files view =================
-// All files, biggest first. Sorting (key, index) pairs keeps the comparisons in cache;
+// Files and folders, biggest first. Sorting (key, index) pairs keeps comparisons in cache;
 // 12 million files sort in a fraction of the time of an index-chasing comparator.
 static std::vector<uint32_t> SortedFiles(const Model& m, const std::atomic<bool>* cancel = nullptr) {
     auto cancelled = [&] { return cancel && cancel->load(std::memory_order_relaxed); };
@@ -855,7 +941,7 @@ static std::vector<uint32_t> SortedFiles(const Model& m, const std::atomic<bool>
         for (size_t i = a; i < e; i++) {
             if ((i & 4095) == 0 && cancelled()) return;
             const Node& x = m.n[i];
-            if ((x.flags & (NF_LIVE | NF_DELETED | NF_DIR)) == NF_LIVE && x.parent != NONE && x.ext != NONE) v.push_back({x.alloc, x.size, (uint32_t)i});
+            if ((x.flags & (NF_LIVE | NF_DELETED | NF_VOLROOT)) == NF_LIVE && x.parent != NONE) v.push_back({x.alloc, x.size, (uint32_t)i});
         }
     }, T);
     if (cancelled()) return {};
@@ -1032,6 +1118,11 @@ void App::OpenItem(uint32_t node) {
 
 void App::CopyPath(uint32_t node) {
     std::wstring p = model->Path(node);
+    if (picked.size() > 1) {
+        p.clear();
+        for (uint32_t i : SelectionRoots()) { if (!p.empty()) p += L"\r\n"; p += model->Path(i); }
+        if (p.empty()) return;
+    }
     if (!OpenClipboard(hwnd)) return;
     EmptyClipboard();
     HGLOBAL hg = GlobalAlloc(GMEM_MOVEABLE, (p.size() + 1) * 2);
@@ -1129,8 +1220,8 @@ void App::ContextMenu(uint32_t node, POINT pt) {
     case 1: ShowInExplorer(node); break;
     case 2: CopyPath(node); break;
     case 3: if (view != 1) { view = 1; Layout(); } bub.FlyTo(*model, node, rcMap); Invalidate(); break;
-    case 4: Delete(node, false); break;
-    case 5: Delete(node, true); break;
+    case 4: if (modelGen == genBefore) DeleteSelection(false); else Delete(node, false); break;
+    case 5: if (modelGen == genBefore) DeleteSelection(true); else Delete(node, true); break;
     case 6: { int v = model->VolumeOf(node); if (v >= 0) StartScan(model->vols[v].root); } break;
     case 7: BombDelete(node); break;
     case 8: OpenItem(node); break;
@@ -1153,7 +1244,7 @@ void App::Delete(uint32_t node, bool permanent) {
     else
         _snwprintf_s(msg, _TRUNCATE, L"%s\n\n%s\n\n%s", path.c_str(), FormatSize(n.alloc).c_str(), permanent ? T(L"Удалить НАВСЕГДА, без корзины?", L"Delete PERMANENTLY, bypassing the Recycle Bin?") : T(L"Переместить в корзину?", L"Move to the Recycle Bin?"));
     bool autoYes = testRun && !delTestRoot.empty() && _wcsnicmp(path.c_str(), delTestRoot.c_str(), delTestRoot.size()) == 0;
-    if (!autoYes && MessageBoxW(hwnd, msg, T(L"WarpTree: удаление", L"WarpTree: delete"), MB_YESNO | (permanent ? MB_ICONWARNING | MB_DEFBUTTON2 : MB_ICONQUESTION)) != IDYES) return;
+    if (!autoYes && !batchDeleteApproved && MessageBoxW(hwnd, msg, T(L"WarpTree: удаление", L"WarpTree: delete"), MB_YESNO | (permanent ? MB_ICONWARNING | MB_DEFBUTTON2 : MB_ICONQUESTION)) != IDYES) return;
     if (building || !filesDone.load()) { status = T(L"Индекс обновился, повторите удаление", L"The index was refreshed, delete again"); Invalidate(); return; }
     {
         uint32_t again = FindByPath(path);
@@ -1258,6 +1349,7 @@ void App::Delete(uint32_t node, bool permanent) {
 void App::PruneFiles() {
     if (!model) return;
     StopSearch();
+    std::erase_if(picked, [&](uint32_t i) { return !model->Live(i); });
     fileRows.erase(std::remove_if(fileRows.begin(), fileRows.end(), [&](uint32_t i) { return !model->Live(i); }), fileRows.end());
     if (allMask.size() == allFiles.size()) {
         size_t w = 0;
@@ -1271,7 +1363,7 @@ void App::PruneFiles() {
 
 void App::CityKeys() {
     city.keyX = city.keyY = city.keyTurn = city.keyUp = 0;
-    if (filterFocus || GetForegroundWindow() != hwnd || testRun || perfMode || !shotPath.empty()) return;
+    if (filterFocus || GetFocus() == pathEdit || GetForegroundWindow() != hwnd || testRun || perfMode || !shotPath.empty()) return;
     auto dn = [](int k) { return (GetAsyncKeyState(k) & 0x8000) != 0; };
     if (GetKeyState(VK_CONTROL) & 0x8000) return;
     double boost = dn(VK_SHIFT) ? 3.0 : 1.0;
@@ -1338,44 +1430,91 @@ void App::PanView(float dx, float dy) {
     Invalidate();
 }
 
-// Clickable path over the map, like Figma's layer path: "D:\ › Work › Assets › file". Each part jumps there.
 void App::DrawCrumb(uint32_t node) {
     crumbChain.clear();
-    if (!model || node == NONE) return;
-    for (uint32_t c = node; c != NONE; c = model->n[c].parent) { crumbChain.push_back(c); if (c == 0) break; }
-    if (model->vols.size() <= 1 && !crumbChain.empty() && crumbChain.back() == 0) crumbChain.pop_back();
-    std::reverse(crumbChain.begin(), crumbChain.end());
-    auto* dc = g.dc();
-    float x = rcMap.left + 8 * S, y0 = rcMap.top + 6 * S, y1 = rcMap.top + 30 * S;
-    float maxX = rcMap.right - 12 * S;
-    // when the path is too long, keep the last parts and show "…" in front
-    std::vector<float> widths;
-    float total = 0;
-    for (uint32_t c : crumbChain) {
-        auto nm = model->Name(c);
-        std::wstring_view v = c == 0 ? std::wstring_view(g_pcName) : nm;
-        IDWriteTextLayout* l = tc.Get(g.dw(), fB.Get(), v.data(), (UINT32)v.size(), 600 * S, 24 * S);
-        DWRITE_TEXT_METRICS tm{}; if (l) l->GetMetrics(&tm);
-        float w = std::min(tm.widthIncludingTrailingWhitespace + 14 * S, 260 * S);
-        widths.push_back(w); total += w + 14 * S;
+    if (!pathEdit) {
+        pathEdit = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"", WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL,
+                                  0, 0, 100, 24, hwnd, (HMENU)3001, GetModuleHandleW(nullptr), nullptr);
+        if (!pathEdit) return;
+        SetWindowTheme(pathEdit, L"DarkMode_Explorer", nullptr);
+        SendMessageW(pathEdit, EM_LIMITTEXT, 32767, 0);
+        oldPathProc = (WNDPROC)SetWindowLongPtrW(pathEdit, GWLP_WNDPROC, (LONG_PTR)PathEditProc);
     }
-    size_t first = 0;
-    while (first + 1 < crumbChain.size() && total > maxX - x - 24 * S) { total -= widths[first] + 14 * S; first++; }
-    D2D1_RECT_F bgr = RC(x - 4 * S, y0 - 2 * S, std::min(maxX, x + total + (first ? 26 * S : 0) + 4 * S), y1 + 2 * S);
-    D2D1_ROUNDED_RECT bg{bgr, 6 * S, 6 * S};
-    dc->FillRoundedRectangle(bg, g.Brush(0x0B0D10, 0.72f));
-    if (first) { Text(L"…", RC(x, y0, x + 18 * S, y1), fB.Get(), C_DIM); x += 22 * S; }
-    for (size_t i = first; i < crumbChain.size(); i++) {
-        uint32_t c = crumbChain[i];
-        std::wstring_view v = c == 0 ? std::wstring_view(g_pcName) : model->Name(c);
-        D2D1_RECT_F r = RC(x, y0, x + widths[i], y1);
-        bool hot = In(r, mx, my), last = i + 1 == crumbChain.size();
-        if (hot) { D2D1_ROUNDED_RECT rr{r, 4 * S, 4 * S}; dc->FillRoundedRectangle(rr, g.Brush(C_ACC, 0.45f)); }
-        Text(v, RC(r.left + 7 * S, r.top, r.right - 4 * S, r.bottom), fB.Get(), last ? 0xFFFFFF : (hot ? 0xFFFFFF : 0xB8C2CE));
-        btns.push_back({r, 1000 + (int)i});
-        x += widths[i];
-        if (!last) { Text(L"›", RC(x, y0, x + 14 * S, y1), fB.Get(), 0x6A7480); x += 14 * S; }
+    if (pathFontScale != S) {
+        HFONT font = CreateFontW(-(int)(14*S), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+                                 OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Segoe UI");
+        SendMessageW(pathEdit, WM_SETFONT, (WPARAM)font, TRUE);
+        if (pathFont) DeleteObject(pathFont);
+        pathFont = font; pathFontScale = S;
+        SendMessageW(pathEdit, EM_SETMARGINS, EC_LEFTMARGIN | EC_RIGHTMARGIN, MAKELPARAM((int)(6*S), (int)(6*S)));
     }
+    RECT desired{(LONG)(rcMap.left + 8*S), (LONG)(rcMap.top + 6*S), (LONG)(rcMap.right - 8*S), (LONG)(rcMap.top + 30*S)};
+    RECT current{}; GetWindowRect(pathEdit, &current); MapWindowPoints(nullptr, hwnd, (POINT*)&current, 2);
+    if (!EqualRect(&desired, &current)) MoveWindow(pathEdit, desired.left, desired.top, std::max(1L, desired.right-desired.left), std::max(1L, desired.bottom-desired.top), TRUE);
+    if (GetFocus() != pathEdit) {
+        std::wstring path = model && node != NONE && node != 0 ? model->Path(node) : L"";
+        if (shownPath != path) { shownPath = path; SetWindowTextW(pathEdit, path.c_str()); }
+    }
+}
+
+void App::EditPath() {
+    DrawCrumb(sel != NONE ? sel : BubbleRoot());
+    if (!pathEdit) return;
+    if (!testRun) SetFocus(pathEdit);
+    SendMessageW(pathEdit, EM_SETSEL, 0, -1);
+}
+
+void App::NavigatePath(std::wstring path) {
+    const size_t first = path.find_first_not_of(L" \t\r\n\"");
+    if (first == std::wstring::npos) return;
+    path = path.substr(first, path.find_last_not_of(L" \t\r\n\"") - first + 1);
+    std::replace(path.begin(), path.end(), L'/', L'\\');
+    if (path.size() == 2 && path[1] == L':') path += L'\\';
+    const uint64_t generation = ++navigationGeneration;
+    uint32_t found = FindByPath(path);
+    if (found != NONE && _wcsicmp(model->Path(found).c_str(), path.c_str()) == 0) {
+        Reveal(found, true); status = path; Invalidate(); return;
+    }
+    const HWND h = hwnd;
+    status = T(L"Проверяю путь…", L"Checking path…");
+    std::thread([h, path = std::move(path), generation] {
+        const DWORD attributes = GetFileAttributesW(LongPath(path).c_str());
+        auto result = new PathCheck{path, attributes, generation};
+        if (!PostMessageW(h, WM_PATHCHECK, 0, (LPARAM)result)) delete result;
+    }).detach();
+}
+
+void App::OnPathCheck(PathCheck* raw) {
+    std::unique_ptr<PathCheck> result(raw);
+    if (result->generation != navigationGeneration) return;
+    if (result->attributes == INVALID_FILE_ATTRIBUTES) {
+        status = T(L"Путь не найден или недоступен: ", L"Path not found or inaccessible: ") + result->path;
+    } else {
+        flyPath = result->path;
+        auto root = result->path;
+        if (!(result->attributes & FILE_ATTRIBUTE_DIRECTORY)) root = root.substr(0, root.find_last_of(L'\\'));
+        StartScan(root);
+    }
+    Invalidate();
+}
+
+static LRESULT CALLBACK PathEditProc(HWND h, UINT message, WPARAM w, LPARAM l) {
+    App* app = g_app;
+    if (!app || !app->oldPathProc) return DefWindowProcW(h, message, w, l);
+    if (message == WM_GETDLGCODE) return DLGC_WANTALLKEYS | DLGC_WANTCHARS;
+    if (message == WM_CHAR && (w == 13 || w == 27)) return 0;
+    if (message == WM_KEYDOWN) {
+        if (w == 'A' && (GetKeyState(VK_CONTROL) & 0x8000)) { SendMessageW(h, EM_SETSEL, 0, -1); return 0; }
+        if (w == VK_RETURN) {
+            const int length = GetWindowTextLengthW(h);
+            std::wstring path(length + 1, L'\0'); GetWindowTextW(h, path.data(), length + 1); path.resize(length);
+            app->NavigatePath(std::move(path));
+            if (!app->testRun) SetFocus(app->hwnd);
+            return 0;
+        }
+        if (w == VK_ESCAPE) { SetWindowTextW(h, app->shownPath.c_str()); if (!app->testRun) SetFocus(app->hwnd); return 0; }
+    }
+    return CallWindowProcW(app->oldPathProc, h, message, w, l);
 }
 
 void App::BombDelete(uint32_t node) {
@@ -1746,7 +1885,7 @@ void App::DrawTabs() {
     auto* dc = g.dc();
     Card(rcLeft);
     float x = rcTabs.left + 10 * S;
-    const wchar_t* names[2] = {T(L"Дерево", L"Tree"), T(L"Файлы", L"Files")};
+    const wchar_t* names[2] = {T(L"Дерево", L"Tree"), T(L"Поиск", L"Search")};
     D2D1_RECT_F box = RC(x, rcTabs.top + 8 * S, x + 172 * S, rcTabs.bottom - 4 * S);
     D2D1_ROUNDED_RECT br{box, 8 * S, 8 * S};
     dc->FillRoundedRectangle(br, g.Brush(C_BG));
@@ -1761,9 +1900,9 @@ void App::DrawTabs() {
     x = box.right;
     if (leftTab == 1) {
         wchar_t b[128];
-        if (filterActive) _snwprintf_s(b, _TRUNCATE, T(L"%s файлов, ищу…", L"%s files, searching…"), FormatCount(fileRows.size()).c_str());
-        else if (!filter.empty()) _snwprintf_s(b, _TRUNCATE, T(L"%s файлов · %.1f мс%s", L"%s files · %.1f ms%s"), FormatCount(fileRows.size()).c_str(), searchMs, searchIncremental ? T(L" (уточнение)", L" (narrowed)") : L"");
-        else _snwprintf_s(b, _TRUNCATE, T(L"%s файлов", L"%s files"), FormatCount(fileRows.size()).c_str());
+        if (filterActive) _snwprintf_s(b, _TRUNCATE, T(L"%s объектов, ищу…", L"%s items, searching…"), FormatCount(fileRows.size()).c_str());
+        else if (!filter.empty()) _snwprintf_s(b, _TRUNCATE, T(L"%s объектов · %.1f мс%s", L"%s items · %.1f ms%s"), FormatCount(fileRows.size()).c_str(), searchMs, searchIncremental ? T(L" (уточнение)", L" (narrowed)") : L"");
+        else _snwprintf_s(b, _TRUNCATE, T(L"%s объектов", L"%s items"), FormatCount(fileRows.size()).c_str());
         Text(b, RC(x + 10 * S, rcTabs.top + 4 * S, rcTabs.right - 12 * S, rcTabs.bottom), fR.Get(), C_DIM);
     } else if (model && !model->vols.empty()) {
         wchar_t b[128]; _snwprintf_s(b, _TRUNCATE, T(L"%s объектов в индексе", L"%s items indexed"), FormatCount(model->liveNodes - 1).c_str());
@@ -1828,7 +1967,7 @@ void App::DrawTree(D2D1_RECT_F a) {
         const Node& n = m.n[row.node];
         float y = a.top + hh + r * rh;
         D2D1_RECT_F rr = RC(a.left, y, a.right, y + rh);
-        bool isSel = row.node == sel;
+        bool isSel = Selected(row.node);
         D2D1_ROUNDED_RECT rrr{RC(rr.left + 4 * S, rr.top + 1, rr.right - 12 * S, rr.bottom - 1), 6 * S, 6 * S};
         if (isSel) {
             dc->FillRoundedRectangle(rrr, g.Brush(C_SEL));
@@ -1907,7 +2046,7 @@ void App::DrawFiles(D2D1_RECT_F a) {
     dc->FillRoundedRectangle(fr, g.Brush(C_BG));
     dc->DrawRoundedRectangle(fr, g.Brush(filterFocus ? C_ACC : C_LINE), 1.f * S);
     D2D1_RECT_F ft = RC(rcFilter.left + 8 * S, rcFilter.top, rcFilter.right - 8 * S, rcFilter.bottom);
-    if (filter.empty() && !filterFocus) Text(T(L"Поиск по имени, или *.mp4 для типа  (Ctrl+F)", L"Search by name, or *.mp4 for a type  (Ctrl+F)"), ft, fL.Get(), 0x5C636D);
+    if (filter.empty() && !filterFocus) Text(T(L"Найти файл или папку  (Ctrl+F)", L"Find a file or folder  (Ctrl+F)"), ft, fL.Get(), 0x5C636D);
     else {
         std::wstring t = filter;
         if (filterFocus && ((GetTickCount() / 530) & 1) == 0) t += L"▏";
@@ -1934,9 +2073,9 @@ void App::DrawFiles(D2D1_RECT_F a) {
             float y = a.top + hh + r * rh;
             D2D1_RECT_F rr = RC(a.left, y, a.right, y + rh);
             D2D1_ROUNDED_RECT rrr{RC(rr.left + 4 * S, rr.top + 1, rr.right - 12 * S, rr.bottom - 1), 6 * S, 6 * S};
-            if (i == sel) { dc->FillRoundedRectangle(rrr, g.Brush(C_SEL)); dc->FillRectangle(RC(rr.left + 4 * S, rr.top + 4 * S, rr.left + 7 * S, rr.bottom - 4 * S), g.Brush(C_ACC)); }
+            if (Selected(i)) { dc->FillRoundedRectangle(rrr, g.Brush(C_SEL)); dc->FillRectangle(RC(rr.left + 4 * S, rr.top + 4 * S, rr.left + 7 * S, rr.bottom - 4 * S), g.Brush(C_ACC)); }
             else if (fileTop + r == hoverRow) dc->FillRoundedRectangle(rrr, g.Brush(C_HOVER));
-            uint32_t ec = n.ext < m.exts.size() ? m.exts[n.ext].color : 0x808080;
+            uint32_t ec = (n.flags & NF_DIR) ? C_FOLDER : (n.ext < m.exts.size() ? m.exts[n.ext].color : 0x808080);
             dc->FillRectangle(RC(c0 + 8 * S, y + rh * 0.24f, c0 + 17 * S, y + rh * 0.78f), g.Brush(ec));
             uint32_t tcol = (n.flags & NF_PENDING) ? 0x5A6068 : C_TEXT;
             Text(m.Name(i), RC(c0 + 24 * S, y, c1 - 4 * S, y + rh), fL.Get(), tcol);
@@ -2754,6 +2893,7 @@ void App::RunPerf() {
 
 // ================= input =================
 void App::OnMouseDown(float x, float y, bool dbl) {
+    if (pathEdit && GetFocus() == pathEdit && !testRun) SetFocus(hwnd);
     downX = x; downY = y; panMoved = false;
     SetCapture(hwnd);
     for (auto& b : btns) {
@@ -2848,15 +2988,15 @@ void App::OnMouseDown(float x, float y, bool dbl) {
             if (ri < 0 || ri >= (int)rows.size()) return;
             const Row& row = rows[ri];
             float ex = rcList.left + 6 * S + row.depth * 16 * S;
-            if (x >= ex - 2 * S && x < ex + 14 * S) { Toggle(ri); sel = row.node; return; }
-            sel = row.node;
+            if (x >= ex - 2 * S && x < ex + 14 * S) { const uint32_t node = row.node; Toggle(ri); picked.clear(); sel = selectionAnchor = node; return; }
+            SelectRow(ri);
             if (dbl) { if (model->IsDir(row.node)) Toggle(ri); else OpenItem(row.node); }
             if (Side() && !dbl) FlyMap(sel);
         } else {
             int ri = fileTop + r;
             if (ri < 0 || ri >= (int)fileRows.size()) return;
-            fileSel = ri; sel = fileRows[ri];
-            if (dbl) OpenItem(sel);
+            SelectRow(ri);
+            if (dbl) { if (model->IsDir(sel)) Reveal(sel, true); else OpenItem(sel); }
             if (Side()) FlyMap(sel);
         }
         Invalidate();
@@ -3066,6 +3206,7 @@ void App::OnRightClick(float x, float y) {
         else { int h = tm.Hit(x, y); if (h >= 0) node = tm.rects[h].node; }
     }
     if (node == NONE) return;
+    if (!Selected(node)) { picked.clear(); selectionAnchor = node; }
     sel = node;
     Render();
     POINT pt{(LONG)x, (LONG)y};
@@ -3092,6 +3233,7 @@ void App::OnChar(wchar_t c) {
 }
 
 void App::OnKey(WPARAM vk) {
+    if (vk == 'L' && (GetKeyState(VK_CONTROL) & 0x8000)) { EditPath(); return; }
     if (vk == VK_ESCAPE && (building || !jobs.empty() || !filesDone.load() || filterActive)) { CancelWork(); return; }
     bool ctrl = GetKeyState(VK_CONTROL) & 0x8000, shift = GetKeyState(VK_SHIFT) & 0x8000;
     if (vk == 'F' && ctrl) {
@@ -3113,6 +3255,13 @@ void App::OnKey(WPARAM vk) {
     if (vk == '6' && ctrl) { view = 5; Layout(); Invalidate(); return; }
     if (vk == '7' && ctrl) { view = 6; Layout(); Invalidate(); return; }
     if (!model) return;
+    if (vk == 'A' && ctrl) {
+        picked.clear();
+        if (leftTab == 0) for (auto& row : rows) { if (!(model->n[row.node].flags & NF_VOLROOT)) picked.insert(row.node); }
+        else for (uint32_t i : fileRows) picked.insert(i);
+        if (!picked.empty()) { if (!picked.contains(sel)) sel = *picked.begin(); selectionAnchor = sel; }
+        Invalidate(); return;
+    }
     if (view == 6 && (vk == VK_BACK || vk == VK_ESCAPE)) {
         if (vk == VK_ESCAPE || sel == NONE) lt.FitAll(rcMap, false);
         else { uint32_t p = model->n[sel].parent; if (p != NONE && p != 0) { lt.FlyTo(p, rcMap); Reveal(p, false); } }
@@ -3139,7 +3288,7 @@ void App::OnKey(WPARAM vk) {
         }
         Invalidate(); return;
     }
-    if (sel != NONE && vk == VK_DELETE) { Delete(sel, shift); return; }
+    if (sel != NONE && vk == VK_DELETE) { DeleteSelection(shift); return; }
     if (sel != NONE && vk == 'C' && ctrl) { CopyPath(sel); return; }
     int vis = VisibleRows();
     if (leftTab == 0) {
@@ -3170,7 +3319,7 @@ void App::OnKey(WPARAM vk) {
         case VK_PRIOR: SelectRow(std::max(0, r - vis)); break;
         case VK_HOME: SelectRow(0); break;
         case VK_END: SelectRow((int)fileRows.size() - 1); break;
-        case VK_RETURN: if (sel != NONE) OpenItem(sel); break;
+        case VK_RETURN: if (sel != NONE) { if (model->IsDir(sel)) Reveal(sel, true); else OpenItem(sel); } break;
         }
     }
     Invalidate();
@@ -3191,6 +3340,13 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     }
     case WM_ERASEBKGND: return 1;
+    case WM_CTLCOLOREDIT:
+        if (a && (HWND)lp == a->pathEdit) {
+            SetTextColor((HDC)wp, RGB(231,234,240)); SetBkColor((HDC)wp, RGB(20,23,29));
+            static HBRUSH background = CreateSolidBrush(RGB(20,23,29)); return (LRESULT)background;
+        }
+        break;
+    case WM_PATHCHECK: if (a) a->OnPathCheck((PathCheck*)lp); else delete (PathCheck*)lp; return 0;
     case WM_SIZE: if (a && wp != SIZE_MINIMIZED) { a->g.Resize(LOWORD(lp), HIWORD(lp)); a->Invalidate(); } return 0;
     case WM_DPICHANGED: {
         if (a) { a->S = HIWORD(wp) / 96.f; a->CreateFonts(); }
@@ -3274,7 +3430,7 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_FILESREADY: if (a) a->OnFilesReady((std::pair<uint64_t, std::vector<uint32_t>>*)lp); return 0;
     case WM_GETMINMAXINFO: ((MINMAXINFO*)lp)->ptMinTrackSize = {800, 500}; return 0;
     case WM_CLOSE: if (a) { a->diskRefresh.Stop(); a->CancelWork(); a->SaveSettings(); } DestroyWindow(h); return 0;
-    case WM_DESTROY: PostQuitMessage(0); return 0;
+    case WM_DESTROY: if (a && a->pathFont) { DeleteObject(a->pathFont); a->pathFont = nullptr; } PostQuitMessage(0); return 0;
     }
     return DefWindowProcW(h, msg, wp, lp);
 }
@@ -3364,7 +3520,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int show) {
     wc.lpszClassName = L"WarpTreeMain";
     RegisterClassExW(&wc);
     DWORD ex = hidden ? (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE) : 0;
-    HWND h = CreateWindowExW(ex, wc.lpszClassName, app.elevated ? T(L"WarpTree " WT_VERSION_W L"  (администратор · MFT)", L"WarpTree " WT_VERSION_W L"  (administrator · MFT)") : L"WarpTree " WT_VERSION_W, WS_OVERLAPPEDWINDOW,
+    HWND h = CreateWindowExW(ex, wc.lpszClassName, app.elevated ? T(L"WarpTree " WT_VERSION_W L"  (администратор · MFT)", L"WarpTree " WT_VERSION_W L"  (administrator · MFT)") : L"WarpTree " WT_VERSION_W, WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
                              hidden ? -32000 : CW_USEDEFAULT, hidden ? -32000 : CW_USEDEFAULT, W, H, nullptr, nullptr, inst, nullptr);
     app.hwnd = h;
     BOOL dark = TRUE;

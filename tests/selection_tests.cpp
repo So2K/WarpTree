@@ -12,7 +12,8 @@ static BOOL WINAPI TestRelease() {
     if (old) WndProc(old, WM_CAPTURECHANGED, 0, 0);
     return TRUE;
 }
-static SHORT WINAPI TestKey(int) { return 0; }
+static bool testShift = false, testControl = false;
+static SHORT WINAPI TestKey(int key) { return ((key == VK_SHIFT && testShift) || (key == VK_CONTROL && testControl)) ? (SHORT)0x8000 : 0; }
 static HCURSOR WINAPI TestCursor(HCURSOR) { return nullptr; }
 #define SetCapture TestCapture
 #define ReleaseCapture TestRelease

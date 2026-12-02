@@ -49,11 +49,16 @@ How it gets there:
 - Flame: rows from the top down. Wheel zooms horizontally, drag pans.
 - L-Tree: branch thickness follows the size of the folder (area is kept at every fork), files hang as fruit coloured by type.
 - 3D City: drag orbits around the point under the cursor with inertia, right or middle button pans, wheel zooms into the point, WASD/QE/RF fly. Press B to drop a bomb on the selected file.
-- Files tab: every file by size, search by name, several words, or `*.ext`.
+- Search tab: files and folders by size. Search by name, several words, or `*.ext`. Folder totals are already in the index, so their size appears with the result.
 
 Double-click a file to open it. Del sends to the Recycle Bin, Shift+Del deletes permanently in parallel threads (it never follows junctions or symlinks). The tree and the maps update right away, without a rescan. Right-click shows the Explorer menu.
 
 Single-click selection stays in sync between the map and the tree/files list.
+Shift-click or Shift plus arrow keys selects a range. Ctrl-click toggles individual
+items, Ctrl+A selects the visible list, and Del operates on the selection with one
+confirmation. Ctrl+C copies the selected paths.
+The address bar shows the full path. Press Ctrl+L to copy or replace it, then Enter
+to find it in the index or scan a new folder. Escape cancels editing.
 During scanning or indexing, use Stop or Esc to cancel while keeping the previous
 index. External deletions update the tree and maps automatically; drive free space
 is read from Windows every few seconds and after deletion, including Recycle Bin use.
