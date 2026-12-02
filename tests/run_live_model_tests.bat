@@ -13,4 +13,3 @@ cl /nologo /O2 /Gy /W3 /EHsc /std:c++20 /utf-8 /MT /DUNICODE /D_UNICODE /arch:AV
  user32.lib gdi32.lib shell32.lib ole32.lib oleaut32.lib d2d1.lib dwrite.lib d3d11.lib dxgi.lib d3dcompiler.lib windowscodecs.lib dwmapi.lib advapi32.lib uxtheme.lib dbghelp.lib shlwapi.lib winhttp.lib || exit /b 1
 build\live-model-tests\live_model_tests.exe
 exit /b %errorlevel%
-
