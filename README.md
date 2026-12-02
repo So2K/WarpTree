@@ -53,7 +53,17 @@ How it gets there:
 
 Double-click a file to open it. Del sends to the Recycle Bin, Shift+Del deletes permanently in parallel threads (it never follows junctions or symlinks). The tree and the maps update right away, without a rescan. Right-click shows the Explorer menu.
 
+Single-click selection stays in sync between the map and the tree/files list.
+During scanning or indexing, use Stop or Esc to cancel while keeping the previous
+index. External deletions update the tree and maps automatically; drive free space
+is read from Windows every few seconds and after deletion, including Recycle Bin use.
+
 Russian and English interface (button in the toolbar).
+
+Regression checks are in `tests/run_*_tests.bat`. They use generated models and
+owned temporary files, hidden windows and GPU readback without taking input or
+foreground focus. They cover cancellation, late worker results, live deletion,
+selection synchronization and the 3D orbit anchor.
 
 ## Install
 

@@ -1,0 +1,99 @@
+// Real hidden renderer and input handlers; synthetic drive, no host input.
+#include "../src/views.h"
+#include <cstdio>
+#include <filesystem>
+static HWND WINAPI TestCapture(HWND) { return nullptr; }
+static BOOL WINAPI TestRelease() { return TRUE; }
+static SHORT WINAPI TestKey(int) { return 0; }
+static HCURSOR WINAPI TestCursor(HCURSOR) { return nullptr; }
+#define SetCapture TestCapture
+#define ReleaseCapture TestRelease
+#define GetKeyState TestKey
+#define SetCursor TestCursor
+#define wWinMain InactiveAppEntry
+#include "../src/app.cpp"
+#undef wWinMain
+#undef SetCursor
+#undef GetKeyState
+#undef ReleaseCapture
+#undef SetCapture
+
+int main() {
+    SetPriorityClass(GetCurrentProcess(), BELOW_NORMAL_PRIORITY_CLASS);
+    SetProcessAffinityMask(GetCurrentProcess(), 15);
+    SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    const HWND foreground = GetForegroundWindow();
+    const auto output = std::filesystem::absolute(L"build/gpu-smoke");
+    std::filesystem::create_directories(output);
+    int checks = 0, failures = 0;
+    auto check = [&](bool ok, const char* label) { ++checks; if (!ok) ++failures; std::printf("%s %s\n", ok ? "PASS" : "FAIL", label); };
+    App app;
+    app.testRun = app.demoMode = app.elevated = true;
+    app.fixedDt = 1e-12;
+    g_en = true; g_pcName = L"This PC";
+    app.hwnd = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, L"STATIC", L"WarpTree synthetic GPU test", WS_POPUP, -32000, -32000, 1280, 800, nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
+    if (!app.hwnd || !app.g.Init(app.hwnd)) return 2;
+    app.g.Resize(1280,800); app.CreateFonts();
+    app.model = BuildModel({MakeDemoScan()});
+    if (!app.model || app.model->vols.empty()) return 3;
+    const uint32_t root = app.model->vols[0].node;
+    app.expanded.assign(app.model->n.size(),0); app.expanded[root] = 1; app.BuildRows();
+    app.bub.Reset(root); app.sv.Reset(root); app.lt.Reset(root);
+    Drive drive{}; drive.letter=L'X'; drive.label=L"Synthetic demo"; drive.fs=L"NTFS"; drive.total=1600ull<<30; drive.freeBytes=240ull<<30; drive.type=DRIVE_FIXED;
+    app.drives.push_back(drive);
+    std::vector<uint8_t> pixels;
+    std::wstring snapshot;
+    bool readOk=false, snapshotOk=true;
+    app.beforePresent = [&] { readOk=app.g.ReadPixels(pixels); if(!snapshot.empty()) snapshotOk=app.g.Snapshot(snapshot.c_str()); };
+    auto render = [&](const wchar_t* name = nullptr) {
+        snapshot = name ? (output/name).wstring() : L"";
+        readOk=false; snapshotOk=true; app.Render();
+        return readOk && snapshotOk && pixels.size()==1280*800*4;
+    };
+    for (int view=0; view<7; ++view) {
+        app.view=view; app.Layout();
+        for(int frame=0;frame<12;++frame) render();
+        const std::wstring name=L"view-"+std::to_wstring(view)+L".png";
+        const bool ok=render(name.c_str());
+        std::unordered_set<uint32_t> colors;
+        for(int y=(int)app.rcMap.top+5;y<(int)app.rcMap.bottom-5;y+=4)
+            for(int x=(int)app.rcMap.left+5;x<(int)app.rcMap.right-5;x+=4) {
+                uint32_t c;memcpy(&c,pixels.data()+((size_t)y*1280+x)*4,4);colors.insert(c);
+            }
+        const size_t instances=view==1?app.bub.inst.size():view==5?app.city.statics.size():view==6?app.lt.segs.size()+app.lt.fruits.size():view==3?app.sv.arcs.size():view==4?app.sv.rects.size():app.tm.inst.size();
+        char label[128];sprintf_s(label,"actual GPU view %d renders nonempty geometry and pixel readback (%zu instances)",view,instances);
+        check(ok && instances>0 && colors.size()>8,label);
+    }
+    app.view=5; app.sel=app.hover=NONE; render();
+    float x=0,y=0; int picked=-1;
+    const float centre=(app.rcMap.left+app.rcMap.right)/2;
+    for(float py=app.rcMap.top+85;py<app.rcMap.bottom-85 && picked<0;py+=7)
+        for(float px=app.rcMap.left+65;px<app.rcMap.right-65;px+=7) {
+            if(std::abs(px-centre)<110)continue;
+            const int p=app.city.Pick(px,py);
+            if(p>=0 && !app.model->IsDir(app.city.boxes[p].node)){picked=p;x=px;y=py;break;}
+        }
+    check(picked>=0,"off-centre GPU city frame contains a selectable file building");
+    if(picked>=0) {
+        app.OnMouseMove(x,y); render(L"city-before-pivot.png");
+        const auto before=pixels;
+        double anchor[3]{}; const bool hit=app.city.HitPoint(x,y,anchor);
+        float beforeX=0,beforeY=0;app.city.Project(anchor[0],anchor[1],anchor[2],beforeX,beforeY);
+        const int beforePick=app.city.Pick(x,y);
+        app.OnMouseDown(x,y,false); render(L"city-after-pivot.png");
+        check(before==pixels,"actual GPU frame remains byte-identical on off-centre mouse-down");
+        float afterX=0,afterY=0;app.city.Project(anchor[0],anchor[1],anchor[2],afterX,afterY);
+        check(hit && std::hypot(afterX-beforeX,afterY-beforeY)<0.15 && app.city.Pick(x,y)==beforePick,"rendered orbit start preserves cursor projection and selected building");
+        app.OnMouseMove(x+35,y+18); render(L"city-after-orbit.png");
+        app.city.Project(anchor[0],anchor[1],anchor[2],afterX,afterY);
+        size_t changed=0;for(size_t i=0;i<pixels.size();i+=4)if(memcmp(pixels.data()+i,before.data()+i,4))++changed;
+        std::printf("GPU orbit changed %zu pixels; anchor drift %.6f px\n",changed,std::hypot(afterX-beforeX,afterY-beforeY));
+        check(changed>100 && std::isfinite(app.city.yaw) && std::isfinite(app.city.pitch) && std::hypot(afterX-beforeX,afterY-beforeY)<0.2,"actual GPU orbit changes scene while retaining stable cursor anchor");
+        app.OnMouseUp(x+35,y+18);
+    }
+    check(GetForegroundWindow()==foreground && !IsWindowVisible(app.hwnd),"GPU verification remains hidden and leaves foreground unchanged");
+    app.beforePresent=nullptr;DestroyWindow(app.hwnd);CoUninitialize();
+    std::printf("%d checks, %d failures\n",checks,failures);
+    return failures?1:0;
+}

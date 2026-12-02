@@ -53,6 +53,7 @@ void City::Build(const Model& m, uint32_t r) {
 }
 
 void City::ResetCamera() {
+    EndOrbit();
     gyaw = -0.78; gpitch = 0.72; gdist = 6200; gtx = WORLD / 2; gty = WORLD / 2; gtz = 0;
 }
 
@@ -72,6 +73,7 @@ int City::BoxOf(const Model& m, uint32_t node) const {
 }
 
 void City::FlyTo(const Model& m, uint32_t node) {
+    EndOrbit();
     int bi = BoxOf(m, node);
     if (bi < 0) { ResetCamera(); return; }
     const BoxInst& b = boxes[bi].b;
@@ -130,6 +132,7 @@ bool City::Animate(double dt) {
         input = true;
     }
     if (keyX || keyY || keyTurn || keyUp) {
+        EndOrbit();
         double sp = gdist * 0.9 * dt;
         double fx = -std::cos(gyaw), fy = -std::sin(gyaw);  // forward on the ground (from eye to target)
         double rx = -fy, ry = fx;  // screen right, as in PanPx
@@ -142,7 +145,12 @@ bool City::Animate(double dt) {
     auto ang = [](double a, double b) { double d = std::remainder(b - a, 6.283185307179586); return d; };
     yaw += ang(yaw, gyaw) * k; pitch += (gpitch - pitch) * k;
     dist = std::exp(std::log(dist) + (std::log(gdist) - std::log(dist)) * k);
-    tx += (gtx - tx) * k; ty += (gty - ty) * k; tz += (gtz - tz) * k;
+    if (orbitPivot) {
+        OrbitTarget(yaw, pitch, tx, ty, tz);
+        OrbitTarget(gyaw, gpitch, gtx, gty, gtz);
+    } else {
+        tx += (gtx - tx) * k; ty += (gty - ty) * k; tz += (gtz - tz) * k;
+    }
     bool moving = std::fabs(ang(yaw, gyaw)) > 1e-4 || std::fabs(gpitch - pitch) > 1e-4 || std::fabs(std::log(gdist / dist)) > 1e-3 ||
                   std::fabs(gtx - tx) + std::fabs(gty - ty) + std::fabs(gtz - tz) > dist * 1e-4;
     if (!moving) { yaw = gyaw; pitch = gpitch; dist = gdist; tx = gtx; ty = gty; tz = gtz; }
@@ -220,18 +228,39 @@ bool City::HitPoint(float x, float y, double out[3]) const {
 }
 
 void City::SetPivot(float x, float y) {
-    double p[3];
-    if (!HitPoint(x, y, p)) return;
-    double ex = eye[0], ey = eye[1], ez = eye[2];
-    double dx = ex - p[0], dy = ey - p[1], dz = ez - p[2];
-    double dd = std::sqrt(dx * dx + dy * dy + dz * dz);
-    if (dd < 1) return;
-    double pt = std::asin(std::clamp(dz / dd, -1.0, 1.0));
-    if (pt < 0.06 || pt > 1.53) return;  // pivot above the eye or straight below: keep the current orbit
-    tx = gtx = p[0]; ty = gty = p[1]; tz = gtz = p[2];
-    dist = gdist = dd;
-    yaw = gyaw = std::atan2(dy, dx);
-    pitch = gpitch = std::asin(std::clamp(dz / dd, -1.0, 1.0));
+    pivot[0] = tx; pivot[1] = ty; pivot[2] = tz;
+    HitPoint(x, y, pivot);
+    const double dx = tx - pivot[0], dy = ty - pivot[1], dz = tz - pivot[2];
+    const double cy = std::cos(yaw), sy = std::sin(yaw), cp = std::cos(pitch), sp = std::sin(pitch);
+    // Keep the clicked pivot separate from the look-at target so pressing the mouse does not reframe the scene.
+    pivotOffset[0] = dx * sy - dy * cy;
+    pivotOffset[1] = -dx * cy * sp - dy * sy * sp + dz * cp;
+    pivotOffset[2] = dx * cy * cp + dy * sy * cp + dz * sp;
+    orbitPivot = true;
+    gtx = tx; gty = ty; gtz = tz; gdist = dist; gyaw = yaw; gpitch = pitch;
+}
+
+void City::OrbitTarget(double y, double p, double& x, double& yy, double& z) const {
+    const double cy = std::cos(y), sy = std::sin(y), cp = std::cos(p), sp = std::sin(p);
+    x = pivot[0] + pivotOffset[0] * sy - pivotOffset[1] * cy * sp + pivotOffset[2] * cy * cp;
+    yy = pivot[1] - pivotOffset[0] * cy - pivotOffset[1] * sy * sp + pivotOffset[2] * sy * cp;
+    z = pivot[2] + pivotOffset[1] * cp + pivotOffset[2] * sp;
+}
+
+void City::Orbit(float dx, float dy, double dtEv) {
+    const double ky = -dx * 0.0055, oldPitch = gpitch;
+    gyaw += ky; gpitch = std::clamp(gpitch + dy * 0.0045, 0.06, 1.53);
+    yaw = gyaw; pitch = gpitch;
+    if (orbitPivot) { OrbitTarget(yaw, pitch, tx, ty, tz); gtx = tx; gty = ty; gtz = tz; }
+    const double inv = 1.0 / std::clamp(dtEv, 1 / 500.0, 1 / 20.0);
+    velYaw = velYaw * 0.6 + ky * inv * 0.4;
+    velPitch = velPitch * 0.6 + (gpitch - oldPitch) * inv * 0.4;
+}
+
+void City::EndOrbit() {
+    if (!orbitPivot) return;
+    orbitPivot = false; velYaw = velPitch = 0;
+    gtx = tx; gty = ty; gtz = tz; gdist = dist; gyaw = yaw; gpitch = pitch;
 }
 
 int City::Pick(float x, float y) const {
@@ -275,6 +304,7 @@ bool City::Project(double x, double y, double z, float& sx, float& sy) const {
 }
 
 void City::PanPx(float dx, float dy) {
+    EndOrbit();
     double h = vp.bottom - vp.top;
     double scale = 2 * dist * std::tan(XMConvertToRadians(22.5)) / std::max(1.0, h);
     double fx = -std::cos(gyaw), fy = -std::sin(gyaw);  // camera forward on the ground
@@ -284,6 +314,7 @@ void City::PanPx(float dx, float dy) {
 }
 
 void City::ZoomAt(double factor, float x, float y) {
+    EndOrbit();
     double p[3];
     double nd = std::clamp(gdist * factor, 6.0, 20000.0);
     double f = nd / gdist;

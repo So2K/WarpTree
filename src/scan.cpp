@@ -2,7 +2,8 @@
 #include "common.h"
 #include <memory>
 
-std::shared_ptr<VolScan> ScanTarget(const std::wstring& targetIn, bool forceWalk, std::atomic<uint64_t>* prog, std::wstring* note, unsigned threads) {
+std::shared_ptr<VolScan> ScanTarget(const std::wstring& targetIn, bool forceWalk, std::atomic<uint64_t>* prog, std::wstring* note, unsigned threads, const std::atomic<bool>* cancel) {
+    if (cancel && cancel->load()) return nullptr;
     auto s = std::make_shared<VolScan>();
     std::wstring t = targetIn;
     if (t.size() == 2 && t[1] == L':') t += L'\\';
@@ -20,13 +21,15 @@ std::shared_ptr<VolScan> ScanTarget(const std::wstring& targetIn, bool forceWalk
     if (isDrive && !forceWalk && s->fs == L"NTFS") {
         if (IsElevated()) {
             std::wstring err;
-            if (ScanVolumeMft(t[0], *s, prog, err)) { s->root = t; return s; }
+            if (ScanVolumeMft(t[0], *s, prog, err, cancel)) { s->root = t; return s; }
+            if (cancel && cancel->load()) return nullptr;
             if (note) *note = L"MFT failed (" + err + L"), walking";
         } else if (note) *note = L"no admin: walking";
     }
     s->nodes.clear(); s->names.clear();
     if (prog) prog->store(0);
-    if (!ScanWalk(t, *s, prog, threads)) return nullptr;
+    if (!ScanWalk(t, *s, prog, threads, cancel)) return nullptr;
+    if (cancel && cancel->load()) return nullptr;
     s->seconds = NowSec() - t0;
     return s;
 }

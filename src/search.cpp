@@ -36,15 +36,22 @@ uint64_t NameMask(const wchar_t* s, int n) {
     return m;
 }
 
-void BuildMasks(const Model& m, const std::vector<uint32_t>& files, std::vector<uint64_t>& out) {
+bool BuildMasks(const Model& m, const std::vector<uint32_t>& files, std::vector<uint64_t>& out,
+                const std::atomic<uint64_t>* gen, uint64_t myGen, const std::atomic<bool>* cancel) {
+    auto cancelled = [&] { return (gen && gen->load(std::memory_order_relaxed) != myGen) ||
+                                 (cancel && cancel->load(std::memory_order_relaxed)); };
+    if (cancelled()) { out.clear(); return false; }
     out.resize(files.size());
     size_t n = files.size(), B = 65536;
     ParallelFor((n + B - 1) / B, [&](size_t b) {
         for (size_t k = b * B, e = std::min(n, k + B); k < e; k++) {
+            if ((k & 255) == 0 && cancelled()) return;
             const Node& x = m.n[files[k]];
             out[k] = NameMask(m.names.data() + x.nameOff, x.nameLen);
         }
     });
+    if (cancelled()) { out.clear(); return false; }
+    return true;
 }
 
 struct SearchQuery {

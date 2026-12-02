@@ -37,13 +37,7 @@ public:
     bool Animate(double dt);     // camera + effects; true while anything moves
     int Pick(float x, float y) const;  // index into boxes
     bool Project(double x, double y, double z, float& sx, float& sy) const;
-    void Orbit(float dx, float dy, double dtEv = 1 / 60.0) {
-        double ky = -dx * 0.0055, kp = dy * 0.0045;
-        gyaw += ky; gpitch = std::clamp(gpitch + kp, 0.06, 1.53);
-        yaw = gyaw; pitch = gpitch;            // direct while dragging: no lag under the hand
-        double inv = 1.0 / std::clamp(dtEv, 1 / 500.0, 1 / 20.0);
-        velYaw = velYaw * 0.6 + ky * inv * 0.4; velPitch = velPitch * 0.6 + kp * inv * 0.4;  // per second, smoothed
-    }
+    void Orbit(float dx, float dy, double dtEv = 1 / 60.0);
     double velYaw = 0, velPitch = 0; bool dragging = false;
     double keyX = 0, keyY = 0, keyTurn = 0, keyUp = 0;  // WASD / QE input, -1..1
     void SetPivot(float x, float y);          // orbit around the point under the cursor, no jump
@@ -56,6 +50,10 @@ public:
     // the folder terrace height: depth * H
     static constexpr double H = 7.0, WORLD = 4096.0;
 private:
+    bool orbitPivot = false;
+    double pivot[3]{}, pivotOffset[3]{};
+    void OrbitTarget(double y, double p, double& x, double& yy, double& z) const;
+    void EndOrbit();
     void Ray(float x, float y, double o[3], double d[3]) const;
     std::vector<std::pair<uint32_t, int>> nodeIndex;  // sorted (node, box)
 };

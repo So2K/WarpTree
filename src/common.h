@@ -31,9 +31,9 @@ enum : uint16_t {
 
 static const uint32_t NONE = 0xFFFFFFFFu;
 
-#define WT_VERSION "0.3.0"
-#define WT_VERSION_W L"0.3.0"
-#define WT_VERSION_RC 0,3,0,0
+#define WT_VERSION "0.3.1"
+#define WT_VERSION_W L"0.3.1"
+#define WT_VERSION_RC 0,3,1,0
 
 #pragma pack(push, 4)
 struct Node {
@@ -95,7 +95,7 @@ inline void ParallelFor(size_t n, const std::function<void(size_t)>& fn, unsigne
 }
 
 bool IsElevated();
-bool ScanVolumeMft(wchar_t letter, VolScan& out, std::atomic<uint64_t>* progress, std::wstring& err);
-bool ScanWalk(const std::wstring& root, VolScan& out, std::atomic<uint64_t>* progress, unsigned threads = 0);
+bool ScanVolumeMft(wchar_t letter, VolScan& out, std::atomic<uint64_t>* progress, std::wstring& err, const std::atomic<bool>* cancel = nullptr);
+bool ScanWalk(const std::wstring& root, VolScan& out, std::atomic<uint64_t>* progress, unsigned threads = 0, const std::atomic<bool>* cancel = nullptr);
 std::wstring FormatSize(uint64_t v);
 std::wstring FormatCount(uint64_t v);

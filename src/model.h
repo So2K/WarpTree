@@ -42,6 +42,6 @@ struct Model {
 };
 
 // Build the merged model; node 0 is the virtual "This PC" root.
-std::unique_ptr<Model> BuildModel(std::vector<std::shared_ptr<VolScan>> scans);
-std::shared_ptr<VolScan> ExtractScan(const Model& m, int vol);
+std::unique_ptr<Model> BuildModel(std::vector<std::shared_ptr<VolScan>> scans, const std::atomic<bool>* cancel = nullptr);
+std::shared_ptr<VolScan> ExtractScan(const Model& m, int vol, const std::atomic<bool>* cancel = nullptr);
 uint32_t ExtColor(size_t rank, const std::wstring& name);

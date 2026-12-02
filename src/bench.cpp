@@ -17,7 +17,7 @@ static void Out(const std::wstring& s) {
     if (own) CloseHandle(h);
 }
 
-std::shared_ptr<VolScan> ScanTarget(const std::wstring& target, bool forceWalk, std::atomic<uint64_t>* prog, std::wstring* note, unsigned threads = 0);
+std::shared_ptr<VolScan> ScanTarget(const std::wstring& target, bool forceWalk, std::atomic<uint64_t>* prog, std::wstring* note, unsigned threads = 0, const std::atomic<bool>* cancel = nullptr);
 
 int RunBench(int argc, wchar_t** argv) {
     std::wstring target = L"C:";

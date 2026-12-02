@@ -3,6 +3,10 @@
 
 const wchar_t* g_pcName = L"Этот компьютер";  // name of the virtual root (set by the UI language)
 
+static bool ModelCancelled(const std::atomic<bool>* cancel) {
+    return cancel && cancel->load(std::memory_order_relaxed);
+}
+
 std::wstring FormatSize(uint64_t v) {
     wchar_t b[64];
     const wchar_t* u[] = {L"KB", L"MB", L"GB", L"TB", L"PB"};
@@ -86,9 +90,8 @@ void Model::Remove(uint32_t i, bool resort) {
         if (p == 0) break;
     }
     x.flags |= NF_DELETED;
+    liveNodes -= std::min(liveNodes, uint64_t(f) + d);
     if (resort) Reposition(i);
-    int v = VolumeOf(i);
-    if (v >= 0) vols[v].freeBytes += a;
 }
 
 void Model::Reposition(uint32_t i) {
@@ -107,9 +110,10 @@ void Model::Reposition(uint32_t i) {
     }
 }
 
-std::shared_ptr<VolScan> ExtractScan(const Model& m, int v) {
+std::shared_ptr<VolScan> ExtractScan(const Model& m, int v, const std::atomic<bool>* cancel) {
     // Rebuilds a compact scan of one volume from the live model (deleted subtrees dropped),
     // so a rescan of another drive never needs a second copy of every scan in memory.
+    if (ModelCancelled(cancel)) return nullptr;
     auto s = std::make_shared<VolScan>();
     const VolInfo& vi = m.vols[v];
     s->root = vi.root; s->label = vi.label; s->fs = vi.fs; s->total = vi.total; s->freeBytes = vi.freeBytes;
@@ -122,17 +126,24 @@ std::shared_ptr<VolScan> ExtractScan(const Model& m, int v) {
     order.push_back(vi.node);
     idx[vi.node - off] = 0;
     for (size_t q = 0; q < order.size(); q++) {
+        if ((q & 4095) == 0 && ModelCancelled(cancel)) return nullptr;
         const Node& x = m.n[order[q]];
         const uint32_t* k = m.Kids(order[q]);
-        for (uint32_t j = 0; j < x.count; j++)
+        for (uint32_t j = 0; j < x.count; j++) {
+            if ((j & 4095) == 0 && ModelCancelled(cancel)) return nullptr;
             if (m.Live(k[j])) { idx[k[j] - off] = (uint32_t)order.size(); order.push_back(k[j]); }
+        }
     }
     s->nodes.resize(order.size());
     size_t nameTotal = 0;
-    for (uint32_t i : order) nameTotal += m.n[i].nameLen;
+    for (size_t q = 0; q < order.size(); q++) {
+        if ((q & 4095) == 0 && ModelCancelled(cancel)) return nullptr;
+        nameTotal += m.n[order[q]].nameLen;
+    }
     s->names.resize(nameTotal);
     size_t np = 0;
     for (size_t q = 0; q < order.size(); q++) {
+        if ((q & 4095) == 0 && ModelCancelled(cancel)) return nullptr;
         Node x = m.n[order[q]];
         x.parent = q == 0 ? NONE : idx[x.parent - off];
         memcpy(s->names.data() + np, m.names.data() + x.nameOff, x.nameLen * 2);
@@ -140,7 +151,7 @@ std::shared_ptr<VolScan> ExtractScan(const Model& m, int v) {
         s->nodes[q] = x;
     }
     s->rootIdx = 0;
-    return s;
+    return ModelCancelled(cancel) ? nullptr : s;
 }
 
 uint32_t ExtColor(size_t rank, const std::wstring& name) {
@@ -159,7 +170,8 @@ uint32_t ExtColor(size_t rank, const std::wstring& name) {
     return (r << 16) | (g << 8) | b;
 }
 
-std::unique_ptr<Model> BuildModel(std::vector<std::shared_ptr<VolScan>> scans) {
+std::unique_ptr<Model> BuildModel(std::vector<std::shared_ptr<VolScan>> scans, const std::atomic<bool>* cancel) {
+    if (ModelCancelled(cancel)) return nullptr;
     double t0 = NowSec();
     auto m = std::make_unique<Model>();
     // sort volumes by root path
@@ -170,31 +182,37 @@ std::unique_ptr<Model> BuildModel(std::vector<std::shared_ptr<VolScan>> scans) {
     std::vector<uint32_t> bases(scans.size()), nameBases(scans.size());
     size_t total = 1, ntot = 0;
     for (size_t si = 0; si < scans.size(); si++) {
+        if (ModelCancelled(cancel)) return nullptr;
         auto& s = scans[si];
         size_t cnt = s->nodes.size(), nb = (cnt + B - 1) / B;
         std::vector<uint32_t> live(nb + 1, 0);
         const Node* src = s->nodes.data();
         ParallelFor(nb, [&](size_t b) {
+            if (ModelCancelled(cancel)) return;
             uint32_t c = 0;
             for (size_t i = b * B, e = std::min(cnt, i + B); i < e; i++) c += (src[i].flags & (NF_LIVE | NF_DELETED)) == NF_LIVE;
             live[b + 1] = c;
         });
+        if (ModelCancelled(cancel)) return nullptr;
         for (size_t b = 0; b < nb; b++) live[b + 1] += live[b];
         auto& mp = maps[si];
         mp.assign(cnt, NONE);
         uint32_t base = (uint32_t)total;
         bases[si] = base; nameBases[si] = (uint32_t)(ntot + wcslen(g_pcName));
         ParallelFor(nb, [&](size_t b) {
+            if (ModelCancelled(cancel)) return;
             uint32_t k = base + live[b];
             for (size_t i = b * B, e = std::min(cnt, i + B); i < e; i++)
                 if ((src[i].flags & (NF_LIVE | NF_DELETED)) == NF_LIVE) mp[i] = k++;
         });
+        if (ModelCancelled(cancel)) return nullptr;
         total += live[nb];
         ntot += s->names.size();
     }
     const wchar_t* pcName = g_pcName;
     size_t pcLen = wcslen(pcName);
     m->n.resize(total);
+    if (ModelCancelled(cancel)) return nullptr;
     m->names.resize(ntot + pcLen);
     memcpy(m->names.data(), pcName, pcLen * 2);
     Node& r0 = m->n[0];
@@ -202,6 +220,7 @@ std::unique_ptr<Model> BuildModel(std::vector<std::shared_ptr<VolScan>> scans) {
     r0.parent = NONE; r0.flags = NF_LIVE | NF_DIR; r0.ext = NONE; r0.nameOff = 0; r0.nameLen = (uint16_t)pcLen;
     uint32_t off = 1; uint32_t noff = (uint32_t)pcLen;
     for (size_t si = 0; si < scans.size(); si++) {
+        if (ModelCancelled(cancel)) return nullptr;
         auto& s = scans[si];
         auto& mp = maps[si];
         VolInfo vi;
@@ -217,6 +236,7 @@ std::unique_ptr<Model> BuildModel(std::vector<std::shared_ptr<VolScan>> scans) {
         uint32_t no = noff, rootM = vi.node;
         uint32_t liveHere = 0;
         ParallelFor((cnt + B - 1) / B, [&](size_t b) {
+            if (ModelCancelled(cancel)) return;
             for (size_t i = b * B, e = std::min(cnt, i + B); i < e; i++) {
                 uint32_t d = mp[i];
                 if (d == NONE) continue;
@@ -230,7 +250,11 @@ std::unique_ptr<Model> BuildModel(std::vector<std::shared_ptr<VolScan>> scans) {
                 N0[d] = x;
             }
         });
-        for (size_t i = 0; i < cnt; i++) if (mp[i] != NONE) liveHere++;
+        if (ModelCancelled(cancel)) return nullptr;
+        for (size_t i = 0; i < cnt; i++) {
+            if ((i & 4095) == 0 && ModelCancelled(cancel)) return nullptr;
+            if (mp[i] != NONE) liveHere++;
+        }
         if (!s->names.empty()) memcpy(m->names.data() + noff, s->names.data(), s->names.size() * 2);
         m->vols.push_back(vi);
         off += liveHere; noff += (uint32_t)s->names.size();
@@ -241,25 +265,37 @@ std::unique_ptr<Model> BuildModel(std::vector<std::shared_ptr<VolScan>> scans) {
     Node* N = m->n.data();
     // children CSR
     std::vector<uint32_t> cnts(total, 0);
-    for (size_t i = 1; i < total; i++)
+    for (size_t i = 1; i < total; i++) {
+        if ((i & 4095) == 0 && ModelCancelled(cancel)) return nullptr;
         if ((N[i].flags & NF_LIVE) && N[i].parent != NONE) cnts[N[i].parent]++;
+    }
     uint32_t acc = 0;
-    for (size_t i = 0; i < total; i++) { N[i].first = acc; acc += cnts[i]; N[i].count = 0; }
+    for (size_t i = 0; i < total; i++) {
+        if ((i & 4095) == 0 && ModelCancelled(cancel)) return nullptr;
+        N[i].first = acc; acc += cnts[i]; N[i].count = 0;
+    }
     m->kids.resize(acc);
-    for (size_t i = 1; i < total; i++)
+    for (size_t i = 1; i < total; i++) {
+        if ((i & 4095) == 0 && ModelCancelled(cancel)) return nullptr;
         if ((N[i].flags & NF_LIVE) && N[i].parent != NONE) { Node& p = N[N[i].parent]; m->kids[p.first + p.count++] = (uint32_t)i; }
+    }
     std::vector<uint32_t>().swap(cnts);
     // BFS order from root, accumulate bottom-up
     std::vector<uint32_t> order;
     order.reserve(total);
     order.push_back(0);
     for (size_t q = 0; q < order.size(); q++) {
+        if ((q & 4095) == 0 && ModelCancelled(cancel)) return nullptr;
         const Node& x = N[order[q]];
         const uint32_t* k = m->kids.data() + x.first;
-        for (uint32_t j = 0; j < x.count; j++) order.push_back(k[j]);
+        for (uint32_t j = 0; j < x.count; j++) {
+            if ((j & 4095) == 0 && ModelCancelled(cancel)) return nullptr;
+            order.push_back(k[j]);
+        }
     }
     m->liveNodes = order.size();
     for (size_t q = order.size(); q-- > 1;) {
+        if ((q & 4095) == 0 && ModelCancelled(cancel)) return nullptr;
         const Node& c = N[order[q]];
         Node& p = N[c.parent];
         p.size += c.size; p.alloc += c.alloc; p.files += c.files;
@@ -269,16 +305,22 @@ std::unique_ptr<Model> BuildModel(std::vector<std::shared_ptr<VolScan>> scans) {
     // used space of the volume as the root size for the virtual PC root: keep sums
     // sort children by allocated size, descending
     std::vector<uint32_t> dirs;
-    for (uint32_t i : order) if (N[i].count > 1) dirs.push_back(i);
+    for (size_t q = 0; q < order.size(); q++) {
+        if ((q & 4095) == 0 && ModelCancelled(cancel)) return nullptr;
+        if (N[order[q]].count > 1) dirs.push_back(order[q]);
+    }
     std::sort(dirs.begin(), dirs.end(), [&](uint32_t a, uint32_t b) { return N[a].count > N[b].count; });
+    if (ModelCancelled(cancel)) return nullptr;
     uint32_t* K = m->kids.data();
     ParallelFor(dirs.size(), [&](size_t d) {
+        if (ModelCancelled(cancel)) return;
         const Node& x = N[dirs[d]];
         std::sort(K + x.first, K + x.first + x.count, [&](uint32_t a, uint32_t b) {
             if (N[a].alloc != N[b].alloc) return N[a].alloc > N[b].alloc;
             return N[a].size > N[b].size;
         });
     });
+    if (ModelCancelled(cancel)) return nullptr;
     // extensions: parallel local tables keyed by 64-bit hash
     unsigned T = std::max(1u, std::min(32u, std::thread::hardware_concurrency()));
     struct LocalExt { std::unordered_map<uint64_t, uint32_t> map; std::vector<ExtInfo> list; std::vector<uint64_t> keys; };
@@ -289,6 +331,7 @@ std::unique_ptr<Model> BuildModel(std::vector<std::shared_ptr<VolScan>> scans) {
         auto& L = le[t];
         size_t a = t * per, e = std::min(order.size(), a + per);
         for (size_t q = a; q < e; q++) {
+            if ((q & 4095) == 0 && ModelCancelled(cancel)) return;
             uint32_t i = order[q];
             Node& x = N[i];
             if (x.flags & NF_DIR) { x.ext = NONE; continue; }
@@ -312,13 +355,16 @@ std::unique_ptr<Model> BuildModel(std::vector<std::shared_ptr<VolScan>> scans) {
             x.ext = id;  // local id, remapped below
         }
     });
+    if (ModelCancelled(cancel)) return nullptr;
     std::unordered_map<uint64_t, uint32_t> gmap;
     std::vector<ExtInfo> glist;
     std::vector<std::vector<uint32_t>> remap(T);
     for (unsigned t = 0; t < T; t++) {
+        if (ModelCancelled(cancel)) return nullptr;
         auto& L = le[t];
         remap[t].resize(L.list.size());
         for (size_t j = 0; j < L.list.size(); j++) {
+            if ((j & 4095) == 0 && ModelCancelled(cancel)) return nullptr;
             auto it = gmap.find(L.keys[j]);
             uint32_t g;
             if (it == gmap.end()) { g = (uint32_t)glist.size(); gmap.emplace(L.keys[j], g); glist.push_back(L.list[j]); }
@@ -329,20 +375,24 @@ std::unique_ptr<Model> BuildModel(std::vector<std::shared_ptr<VolScan>> scans) {
     std::vector<uint32_t> rank(glist.size());
     for (size_t j = 0; j < rank.size(); j++) rank[j] = (uint32_t)j;
     std::sort(rank.begin(), rank.end(), [&](uint32_t a, uint32_t b) { return glist[a].alloc > glist[b].alloc; });
+    if (ModelCancelled(cancel)) return nullptr;
     std::vector<uint32_t> pos(glist.size());
     for (size_t j = 0; j < rank.size(); j++) pos[rank[j]] = (uint32_t)j;
     m->exts.resize(glist.size());
     for (size_t j = 0; j < rank.size(); j++) {
+        if ((j & 4095) == 0 && ModelCancelled(cancel)) return nullptr;
         m->exts[j] = std::move(glist[rank[j]]);
         m->exts[j].color = ExtColor(j, m->exts[j].name);
     }
     ParallelFor(T, [&](size_t t) {
         size_t a = t * per, e = std::min(order.size(), a + per);
         for (size_t q = a; q < e; q++) {
+            if ((q & 4095) == 0 && ModelCancelled(cancel)) return;
             Node& x = N[order[q]];
             if (x.ext != NONE) x.ext = pos[remap[t][x.ext]];
         }
     });
+    if (ModelCancelled(cancel)) return nullptr;
     m->buildSeconds = NowSec() - t0;
     return m;
 }

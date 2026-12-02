@@ -3,12 +3,15 @@
 #include "common.h"
 #include <condition_variable>
 #include <deque>
+#include <chrono>
 
 namespace {
 struct Job { uint32_t gid; std::wstring path; };
 }
 
-bool ScanWalk(const std::wstring& rootIn, VolScan& out, std::atomic<uint64_t>* progress, unsigned threads) {
+bool ScanWalk(const std::wstring& rootIn, VolScan& out, std::atomic<uint64_t>* progress, unsigned threads, const std::atomic<bool>* cancel) {
+    auto cancelled = [&] { return cancel && cancel->load(std::memory_order_relaxed); };
+    if (cancelled()) return false;
     double t0 = NowSec();
     if (threads == 0) threads = std::min(32u, std::max(4u, std::thread::hardware_concurrency()));
     threads = std::min(threads, 32u);
@@ -35,6 +38,7 @@ bool ScanWalk(const std::wstring& rootIn, VolScan& out, std::atomic<uint64_t>* p
     bool done = false;
     q.push_back({gid(0, 0), root});
 
+    std::atomic<unsigned> finished{0};
     auto worker = [&](unsigned tid) {
         const DWORD BUF = 256 * 1024;
         uint8_t* buf = (uint8_t*)VirtualAlloc(nullptr, BUF, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
@@ -44,7 +48,9 @@ bool ScanWalk(const std::wstring& rootIn, VolScan& out, std::atomic<uint64_t>* p
             Job job;
             {
                 std::unique_lock<std::mutex> lk(mu);
-                cv.wait(lk, [&] { return !q.empty() || done; });
+                cv.wait_for(lk, std::chrono::milliseconds(30), [&] { return !q.empty() || done || cancelled(); });
+                if (cancelled()) break;
+                if (q.empty() && !done) continue;
                 if (q.empty()) break;
                 job = std::move(q.front()); q.pop_front();
                 active++;
@@ -58,11 +64,13 @@ bool ScanWalk(const std::wstring& rootIn, VolScan& out, std::atomic<uint64_t>* p
             if (h != INVALID_HANDLE_VALUE) {
                 bool first = true;
                 for (;;) {
+                    if (cancelled()) break;
                     BOOL ok = GetFileInformationByHandleEx(h, first ? FileFullDirectoryRestartInfo : FileFullDirectoryInfo, buf, BUF);
                     first = false;
                     if (!ok) break;
                     auto* e = (FILE_FULL_DIR_INFO*)buf;
                     for (;;) {
+                        if (cancelled()) break;
                         uint32_t nl = e->FileNameLength / 2;
                         const wchar_t* nm = e->FileName;
                         bool dot = (nl == 1 && nm[0] == L'.') || (nl == 2 && nm[0] == L'.' && nm[1] == L'.');
@@ -110,7 +118,7 @@ bool ScanWalk(const std::wstring& rootIn, VolScan& out, std::atomic<uint64_t>* p
             {
                 std::lock_guard<std::mutex> lk(mu);
                 // depth-first-ish: newest jobs at the front keeps paths short-lived
-                for (auto it = newJobs.rbegin(); it != newJobs.rend(); ++it) q.push_front(std::move(*it));
+                if (!cancelled()) for (auto it = newJobs.rbegin(); it != newJobs.rend(); ++it) q.push_front(std::move(*it));
                 active--;
                 if (q.empty() && active == 0) done = true;
             }
@@ -118,10 +126,19 @@ bool ScanWalk(const std::wstring& rootIn, VolScan& out, std::atomic<uint64_t>* p
             newJobs.clear();
         }
         VirtualFree(buf, 0, MEM_RELEASE);
+        ++finished;
     };
     std::vector<std::thread> ws;
     for (unsigned t = 0; t < threads; t++) ws.emplace_back(worker, t);
+    while (finished.load() < threads) {
+        if (cancelled()) {
+            for (auto& w : ws) CancelSynchronousIo(w.native_handle());
+            cv.notify_all();
+        }
+        Sleep(10);
+    }
     for (auto& w : ws) w.join();
+    if (cancelled()) return false;
 
     // Flatten thread-local arrays into one.
     std::vector<uint32_t> nodeOff(threads + 1, 0), nameOff(threads + 1, 0);
@@ -132,9 +149,11 @@ bool ScanWalk(const std::wstring& rootIn, VolScan& out, std::atomic<uint64_t>* p
     out.nodes.resize(nodeOff[threads]);
     out.names.resize(nameOff[threads]);
     ParallelFor(threads, [&](size_t t) {
+        if (cancelled()) return;
         Node* dst = out.nodes.data() + nodeOff[t];
         auto& L = loc[t];
         for (size_t i = 0; i < L.nodes.size(); i++) {
+            if ((i & 4095) == 0 && cancelled()) return;
             Node n = L.nodes[i];
             if (n.parent != NONE) n.parent = nodeOff[n.parent >> 27] + (n.parent & ((1u << 27) - 1));
             n.nameOff += nameOff[t];
@@ -144,6 +163,7 @@ bool ScanWalk(const std::wstring& rootIn, VolScan& out, std::atomic<uint64_t>* p
         std::vector<Node>().swap(L.nodes);
         std::vector<wchar_t>().swap(L.names);
     });
+    if (cancelled()) { out.nodes.clear(); out.names.clear(); return false; }
     out.rootIdx = 0;
     out.mft = false;
     out.seconds = NowSec() - t0;

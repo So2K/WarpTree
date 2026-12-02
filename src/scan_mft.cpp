@@ -53,15 +53,28 @@ bool DecodeRuns(const uint8_t* p, const uint8_t* end, std::vector<Extent>& out, 
     return true;
 }
 
-bool ReadAt(HANDLE h, uint64_t off, void* buf, DWORD len, HANDLE ev) {
+bool AwaitIo(HANDLE h, OVERLAPPED& ov, DWORD& got, const std::atomic<bool>* cancel) {
+    while (WaitForSingleObject(ov.hEvent, 30) == WAIT_TIMEOUT) {
+        if (cancel && cancel->load(std::memory_order_relaxed)) {
+            CancelIoEx(h, &ov);
+            GetOverlappedResult(h, &ov, &got, TRUE);  // drain before the caller releases its buffer
+            return false;
+        }
+    }
+    return GetOverlappedResult(h, &ov, &got, FALSE) != FALSE;
+}
+
+bool ReadAt(HANDLE h, uint64_t off, void* buf, DWORD len, HANDLE ev, const std::atomic<bool>* cancel) {
+    if (cancel && cancel->load(std::memory_order_relaxed)) return false;
     OVERLAPPED ov{};
     ov.Offset = (DWORD)off; ov.OffsetHigh = (DWORD)(off >> 32);
     ov.hEvent = ev;
+    ResetEvent(ev);
     DWORD got = 0;
     if (!ReadFile(h, buf, len, nullptr, &ov)) {
         if (GetLastError() != ERROR_IO_PENDING) return false;
     }
-    if (!GetOverlappedResult(h, &ov, &got, TRUE)) return false;
+    if (!AwaitIo(h, ov, got, cancel)) return false;
     return got == len;
 }
 
@@ -72,7 +85,9 @@ struct ExtName { uint32_t base, parent; int prio; std::wstring name; };
 
 }  // namespace
 
-bool ScanVolumeMft(wchar_t letter, VolScan& out, std::atomic<uint64_t>* progress, std::wstring& err) {
+bool ScanVolumeMft(wchar_t letter, VolScan& out, std::atomic<uint64_t>* progress, std::wstring& err, const std::atomic<bool>* cancel) {
+    auto cancelled = [&] { return cancel && cancel->load(std::memory_order_relaxed); };
+    if (cancelled()) return false;
     double t0 = NowSec();
     wchar_t vpath[] = L"\\\\.\\X:";
     vpath[4] = letter;
@@ -84,7 +99,7 @@ bool ScanVolumeMft(wchar_t letter, VolScan& out, std::atomic<uint64_t>* progress
     {
         OVERLAPPED ov{}; ov.hEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
         BOOL ok = DeviceIoControl(h, FSCTL_GET_NTFS_VOLUME_DATA, nullptr, 0, &vd, sizeof(vd), &cb, &ov);
-        if (!ok && GetLastError() == ERROR_IO_PENDING) ok = GetOverlappedResult(h, &ov, &cb, TRUE);
+        if (!ok && GetLastError() == ERROR_IO_PENDING) ok = AwaitIo(h, ov, cb, cancel);
         CloseHandle(ov.hEvent);
         if (!ok) { err = L"not NTFS"; CloseHandle(h); return false; }
     }
@@ -102,22 +117,23 @@ bool ScanVolumeMft(wchar_t letter, VolScan& out, std::atomic<uint64_t>* progress
     // volumes: ERROR_NOT_SUPPORTED), to the same bytes on the physical disk at the partition offset.
     HANDLE rh = h, phys = INVALID_HANDLE_VALUE;
     uint64_t rbase = 0;
-    if (!ReadAt(h, 0, r0, 4096, ev0)) {
+    if (!ReadAt(h, 0, r0, 4096, ev0, cancel) && !cancelled()) {
         uint8_t ex[1024]; DWORD cbx = 0;
         OVERLAPPED ov{}; ov.hEvent = ev0;
+        ResetEvent(ev0);
         BOOL okx = DeviceIoControl(h, IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS, nullptr, 0, ex, sizeof(ex), &cbx, &ov);
-        if (!okx && GetLastError() == ERROR_IO_PENDING) okx = GetOverlappedResult(h, &ov, &cbx, TRUE);
+        if (!okx && GetLastError() == ERROR_IO_PENDING) okx = AwaitIo(h, ov, cbx, cancel);
         auto* de = (VOLUME_DISK_EXTENTS*)ex;
         if (okx && de->NumberOfDiskExtents == 1) {
             wchar_t pd[64]; swprintf_s(pd, L"\\\\.\\PhysicalDrive%lu", de->Extents[0].DiskNumber);
             phys = CreateFileW(pd, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, FILE_FLAG_NO_BUFFERING | FILE_FLAG_OVERLAPPED, nullptr);
-            if (phys != INVALID_HANDLE_VALUE && ReadAt(phys, (uint64_t)de->Extents[0].StartingOffset.QuadPart, r0, 4096, ev0) && memcmp(r0 + 3, "NTFS", 4) == 0) {
+            if (phys != INVALID_HANDLE_VALUE && ReadAt(phys, (uint64_t)de->Extents[0].StartingOffset.QuadPart, r0, 4096, ev0, cancel) && memcmp(r0 + 3, "NTFS", 4) == 0) {
                 rh = phys; rbase = (uint64_t)de->Extents[0].StartingOffset.QuadPart;
                 out.viaDisk = true;
             }
         }
     }
-    bool okRead = ReadAt(rh, rbase + (uint64_t)vd.MftStartLcn.QuadPart * clus, r0, rd0, ev0);
+    bool okRead = ReadAt(rh, rbase + (uint64_t)vd.MftStartLcn.QuadPart * clus, r0, rd0, ev0, cancel);
     DWORD le = GetLastError();
     if (!okRead || rd<uint32_t>(r0) != 0x454C4946 || !ApplyFixup(r0, recSize)) {
         wchar_t eb[256];
@@ -134,7 +150,7 @@ bool ScanVolumeMft(wchar_t letter, VolScan& out, std::atomic<uint64_t>* progress
         uint8_t* bb = (uint8_t*)VirtualAlloc(nullptr, (SIZE_T)maxB, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
         if (!bb) return false;
         bool ok = true;
-        for (auto& e : rl) { if (!ReadAt(rh, rbase + e.lcn * clus, bb + e.vcn * clus, (DWORD)(e.len * clus), ev0)) { ok = false; break; } }
+        for (auto& e : rl) { if (!ReadAt(rh, rbase + e.lcn * clus, bb + e.vcn * clus, (DWORD)(e.len * clus), ev0, cancel)) { ok = false; break; } }
         if (ok) out.assign(bb, bb + std::min<uint64_t>(dsize, maxB));
         VirtualFree(bb, 0, MEM_RELEASE);
         return ok;
@@ -197,7 +213,7 @@ bool ScanVolumeMft(wchar_t letter, VolScan& out, std::atomic<uint64_t>* progress
             uint64_t disk = (ex->lcn + (vcn - ex->vcn)) * clus;
             uint32_t inCl = (uint32_t)(byte % clus);
             uint32_t rlen = std::max<uint32_t>(clus, rd0);
-            if (!ReadAt(rh, rbase + disk, rx, rlen, ev0)) continue;
+            if (!ReadAt(rh, rbase + disk, rx, rlen, ev0, cancel)) continue;
             uint8_t* r = rx + inCl;
             if (rd<uint32_t>(r) != 0x454C4946 || !ApplyFixup(r, recSize)) continue;
             scanAttrs(r, false);
@@ -280,10 +296,10 @@ bool ScanVolumeMft(wchar_t letter, VolScan& out, std::atomic<uint64_t>* progress
         uint8_t* buf = (uint8_t*)VirtualAlloc(nullptr, CH, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
         HANDLE ev = CreateEventW(nullptr, TRUE, FALSE, nullptr);
         size_t ci;
-        while (!fail && (ci = nextChunk.fetch_add(1)) < chunks.size()) {
+        while (!fail && !cancelled() && (ci = nextChunk.fetch_add(1)) < chunks.size()) {
             const Chunk& c = chunks[ci];
             double r0 = NowSec();
-            if (!ReadAt(rh, rbase + c.disk, buf, c.bytes, ev)) { fail = true; break; }
+            if (!ReadAt(rh, rbase + c.disk, buf, c.bytes, ev, cancel)) { fail = true; break; }
             double r1 = NowSec();
             ioNs += (uint64_t)((r1 - r0) * 1e9);
             bytesRead += c.bytes;
@@ -291,6 +307,7 @@ bool ScanVolumeMft(wchar_t letter, VolScan& out, std::atomic<uint64_t>* progress
             names.reserve(c.bytes / recSize * 14);
             uint32_t cnt = c.bytes / recSize;
             for (uint32_t k = 0; k < cnt; k++) {
+                if ((k & 255) == 0 && cancelled()) break;
                 uint64_t idx = c.firstRec + k;
                 if (idx >= nRec) break;
                 uint8_t* r = buf + (size_t)k * recSize;
@@ -394,23 +411,26 @@ bool ScanVolumeMft(wchar_t letter, VolScan& out, std::atomic<uint64_t>* progress
     double tRead = NowSec() - t0;
     CloseHandle(h);
     if (phys != INVALID_HANDLE_VALUE) CloseHandle(phys);
-    if (fail) { err = L"read error on volume"; out.nodes.clear(); return false; }
+    if (fail || cancelled()) { err = cancelled() ? L"cancelled" : L"read error on volume"; out.nodes.clear(); return false; }
 
     // Concatenate names: rebase chunk-local offsets.
     std::vector<uint64_t> base(chunks.size() + 1, 0);
     for (size_t i = 0; i < chunks.size(); i++) base[i + 1] = base[i] + chunkNames[i].size();
     out.names.resize((size_t)base[chunks.size()]);
     ParallelFor(chunks.size(), [&](size_t ci) {
+        if (cancelled()) return;
         auto& nm = chunkNames[ci];
         if (!nm.empty()) memcpy(out.names.data() + base[ci], nm.data(), nm.size() * 2);
         uint32_t cnt = chunks[ci].bytes / recSize;
         uint64_t end = std::min<uint64_t>(nRec, chunks[ci].firstRec + cnt);
         for (uint64_t i = chunks[ci].firstRec; i < end; i++) {
+            if ((i & 4095) == 0 && cancelled()) return;
             Node& n = nodes[i];
             if ((n.flags & NF_LIVE) && n.nameOff != NONE) n.nameOff += (uint32_t)base[ci];
         }
         std::vector<wchar_t>().swap(nm);
     });
+    if (cancelled()) { out.nodes.clear(); out.names.clear(); return false; }
     // Extension records.
     for (auto& v : extC)
         for (auto& e : v) { nodes[e.base].size += e.size; nodes[e.base].alloc += e.alloc; }
@@ -429,6 +449,7 @@ bool ScanVolumeMft(wchar_t letter, VolScan& out, std::atomic<uint64_t>* progress
         }
     size_t linkCount = 0;
     for (ExtName* e : extra) {
+        if (cancelled()) { out.nodes.clear(); out.names.clear(); return false; }
         const Node& b = out.nodes[e->base];
         if (!(b.flags & NF_LIVE)) continue;
         // skip the primary name itself (same parent and same text)
@@ -457,8 +478,10 @@ bool ScanVolumeMft(wchar_t letter, VolScan& out, std::atomic<uint64_t>* progress
     }
     const uint64_t nAll = out.nodes.size();
     ParallelFor((size_t)((nAll + 65535) / 65536), [&](size_t b) {
+        if (cancelled()) return;
         uint64_t s = b * 65536, e = std::min<uint64_t>(nAll, s + 65536);
         for (uint64_t i = s; i < e; i++) {
+            if ((i & 4095) == 0 && cancelled()) return;
             Node& n = nodes[i];
             if (!(n.flags & NF_LIVE) || i == root) continue;
             if (n.flags & NF_DIR) { n.size = 0; n.alloc = 0; }
@@ -466,6 +489,7 @@ bool ScanVolumeMft(wchar_t letter, VolScan& out, std::atomic<uint64_t>* progress
             if (p >= nRec || p == i || !(nodes[p].flags & NF_LIVE) || !(nodes[p].flags & NF_DIR)) n.parent = root;
         }
     });
+    if (cancelled()) { out.nodes.clear(); out.names.clear(); return false; }
     out.rootIdx = root;
     out.mft = true;
     out.bytesRead = bytesRead;
