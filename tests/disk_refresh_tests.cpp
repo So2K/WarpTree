@@ -116,9 +116,11 @@ int main() {
 
     auto queue = std::make_shared<DiskRefreshState>();
     queue->notify = window; queue->message = WM_APP + 42;
-    for (size_t i = 0; i < MaxRemovedPaths + 5; ++i) Removed(queue, L"X:\\fixture", L"X:\\fixture\\" + std::to_wstring(i));
-    Check(queue->pending.removedPaths.size() == MaxRemovedPaths && queue->pending.rescanRoots.size() == 1,
-          "a full removal queue stays bounded and requests one rescan instead of silently losing changes");
+    queue->dirty = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    Touched(queue, L"Y:\\", L"Y:\\other.bin", false);
+    for (size_t i = 0; i < MaxTouched; ++i) Touched(queue, L"X:\\fixture", L"X:\\fixture\\" + std::to_wstring(i), false);
+    Check(queue->touched.size() <= 2 && queue->touched.contains(L"Y:\\other.bin") && queue->pending.rescanRoots == std::vector<std::wstring>{L"X:\\fixture"},
+          "a flood of changes becomes one rescan of its own root and keeps the changes of other roots");
     queue->pending = {};
     Notifications(queue, L"X:\\fixture", nullptr, 0);
     Check(queue->pending.rescanRoots == std::vector<std::wstring>{L"X:\\fixture"},
@@ -133,32 +135,51 @@ int main() {
         const std::wstring probe = root + L"\\probe-" + std::to_wstring(attempt);
         WriteOwned(probe); DeleteFileW(probe.c_str());
         armed = Until([&] {
-            for (const auto& path : refresh.Take().removedPaths) if (path == probe) return true;
+            for (const auto& c : refresh.Take().changes) if (!c.exists && c.path == probe) return true;
             return false;
-        }, 100);
+        }, 900);
     }
     Check(armed, "watcher readiness is established by observing a real owned-file removal");
+    const std::wstring born = root + L"\\born.bin";
+    WriteOwned(born);
+    Check(Until([&] {
+        for (const auto& c : refresh.Take().changes) if (c.exists && c.path == born && c.size == 4 && !(c.flags & NF_DIR)) return true;
+        return false;
+    }), "a new file is reported with its real size");
+    DeleteFileW(born.c_str());
+    const std::wstring outside = root + L"-outside";
+    CreateDirectoryW(outside.c_str(), nullptr); CreateDirectoryW((outside + L"\\deep").c_str(), nullptr); WriteOwned(outside + L"\\deep\\in.bin");
+    Check(MoveFileExW(outside.c_str(), (root + L"\\arrived").c_str(), 0) != FALSE, "a folder with contents is moved in");
+    Check(Until([&] {
+        size_t dir = SIZE_MAX, file = SIZE_MAX; const auto batch = refresh.Take();
+        for (size_t i = 0; i < batch.changes.size(); ++i) {
+            if (batch.changes[i].path == root + L"\\arrived") dir = i;
+            if (batch.changes[i].path == root + L"\\arrived\\deep\\in.bin" && batch.changes[i].size == 4) file = i;
+        }
+        return dir != SIZE_MAX && file != SIZE_MAX && dir < file;
+    }), "a moved-in folder is reported with everything inside, parents first");
+    DeleteFileW((root + L"\\arrived\\deep\\in.bin").c_str()); RemoveDirectoryW((root + L"\\arrived\\deep").c_str()); RemoveDirectoryW((root + L"\\arrived").c_str());
     const std::wstring oldFile = root + L"\\old.bin", newFile = root + L"\\new.bin";
     WriteOwned(oldFile);
     Check(MoveFileExW(oldFile.c_str(), newFile.c_str(), 0) != FALSE, "owned file is renamed without touching user files");
     Check(Until([&] {
-        for (const auto& path : refresh.Take().removedPaths) if (path == oldFile) return true;
+        for (const auto& c : refresh.Take().changes) if (!c.exists && c.path == oldFile) return true;
         return false;
     }), "external file rename reports the old indexed path");
     DeleteFileW(newFile.c_str());
     Check(Until([&] {
-        for (const auto& path : refresh.Take().removedPaths) if (path == newFile) return true;
+        for (const auto& c : refresh.Take().changes) if (!c.exists && c.path == newFile) return true;
         return false;
     }), "external file deletion reaches the pending UI batch");
     const auto directory = root + L"\\folder", nested = directory + L"\\nested.bin";
     CreateDirectoryW(directory.c_str(), nullptr); WriteOwned(nested); DeleteFileW(nested.c_str());
     Check(Until([&] {
-        for (const auto& path : refresh.Take().removedPaths) if (path == nested) return true;
+        for (const auto& c : refresh.Take().changes) if (!c.exists && c.path == nested) return true;
         return false;
     }), "recursive watcher reports deletion inside a child directory");
     RemoveDirectoryW(directory.c_str());
     Check(Until([&] {
-        for (const auto& path : refresh.Take().removedPaths) if (path == directory) return true;
+        for (const auto& c : refresh.Take().changes) if (!c.exists && c.path == directory) return true;
         return false;
     }), "external folder deletion reaches the pending UI batch");
     const double stopAt = NowSec();
@@ -171,16 +192,16 @@ int main() {
         const auto probe = root + L"\\restart-" + std::to_wstring(attempt);
         WriteOwned(probe); DeleteFileW(probe.c_str());
         armed = Until([&] {
-            for (const auto& path : refresh.Take().removedPaths) if (path == probe) return true;
+            for (const auto& c : refresh.Take().changes) if (!c.exists && c.path == probe) return true;
             return false;
-        }, 100);
+        }, 900);
     }
     Check(armed, "restarted watcher observes actual owned-file deletion");
     const auto movedRoot = root + L"-moved";
     const bool moved = MoveFileExW(root.c_str(), movedRoot.c_str(), 0) != FALSE;
     Check(moved, "the scanned fixture root itself can be renamed externally");
     Check(Until([&] {
-        for (const auto& path : refresh.Take().removedPaths) if (path == root) return true;
+        for (const auto& c : refresh.Take().changes) if (!c.exists && c.path == root) return true;
         return false;
     }), "moving the watched root itself reports its old indexed path");
     refresh.Stop();

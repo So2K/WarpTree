@@ -18,6 +18,7 @@
 #include <deque>
 #include <condition_variable>
 #include <functional>
+#include <utility>
 #include <ctime>
 #include <psapi.h>
 #include <cstdio>
@@ -38,6 +39,7 @@ bool QueryRefines(const std::wstring& nq, const std::wstring& oq, const Model& m
 bool RunSearch(const Model& m, const uint32_t* src, size_t n, const SearchQuery& q, const std::atomic<uint64_t>& gen, uint64_t myGen, std::vector<uint32_t>& out, const uint64_t* masks);
 bool BuildMasks(const Model& m, const std::vector<uint32_t>& files, std::vector<uint64_t>& out, const std::atomic<uint64_t>* gen = nullptr, uint64_t myGen = 0, const std::atomic<bool>* cancel = nullptr);
 void InstallCrashHandler();
+uint64_t NameMask(const wchar_t* s, int n);
 static std::wstring LongPath(const std::wstring& path);
 static bool Gone(const std::wstring& path);
 
@@ -101,15 +103,15 @@ struct Job {
 
 struct Drive { wchar_t letter; std::wstring label, fs; uint64_t total = 0, freeBytes = 0; UINT type = 0; };
 
+struct DelItem { uint32_t node; std::wstring path; uint64_t alloc = 0; bool ok = false; };
 struct DelResult {
-    uint64_t modelGen;
-    bool permanent;
-    uint32_t node;
-    bool ok;
-    std::vector<uint32_t> removedFiles, removedDirs;  // permanent mode
-    uint32_t failed = 0;
+    uint64_t modelGen = 0;
+    bool permanent = false;
+    std::vector<DelItem> items;                       // what the user asked to delete
+    std::vector<uint32_t> removedFiles, removedDirs;  // permanent mode, used when something inside survived
+    size_t objects = 0, failed = 0;
+    DWORD error = 0; std::wstring errorPath;          // the first thing that refused
     double seconds = 0;
-    std::wstring path;
 };
 
 class App {
@@ -130,14 +132,29 @@ public:
     std::unique_ptr<Model> model;
     uint64_t modelGen = 0, modelVer = 0;
     std::vector<std::shared_ptr<VolScan>> pendingScans;   // finished scans waiting for the next model build
-    std::vector<std::wstring> deferredDeletes;           // paths removed while a build was running
     std::vector<std::unique_ptr<Job>> jobs;
     bool building = false, pendingBuild = false;
     std::shared_ptr<std::atomic<bool>> buildCancel;
     std::unique_ptr<Model> pendingModel;
     std::vector<std::unique_ptr<DelResult>> pendingDeleteResults;
     DiskRefresh diskRefresh;
-    DiskRefreshBatch diskChanges;
+    DiskRefreshBatch diskChanges;                        // seen on disk, not in the model yet (it waits for scans and builds)
+    std::unordered_map<std::wstring, double> autoScanAt; // last rescan the program started by itself, per root
+    std::vector<uint32_t> filesAdded;                    // nodes that need a (new) place in allFiles
+    bool filesDirty = false, filesBuilt = false, searchInterrupted = false;
+    void MarkMoved(uint32_t node);
+    double mapBumpAt = 0;
+    std::wstring changeDir; uint32_t changeDirNode = NONE;  // parent of the last applied change
+    std::unordered_map<std::wstring, uint32_t> changeKids; bool changeKidsReady = false;
+    bool ApplyChange(const DiskChange& c);
+    uint32_t ChangeChild(const std::wstring& name);
+    uint32_t FindExact(const std::wstring& p) const;
+    void BumpMap(bool now);
+    void MoveSelection();
+    void RefreshRows();
+    void SyncFiles();
+    void SyncFilesSoon();
+    double filesSyncAt = 0;
     std::vector<Drive> drives;
     bool elevated = false;
     std::wstring lastStat;
@@ -155,8 +172,7 @@ public:
     WNDPROC oldPathProc = nullptr;
     std::wstring shownPath;
     uint64_t navigationGeneration = 0;
-    std::deque<std::pair<std::wstring, bool>> deleteQueue;
-    bool batchDeleteApproved = false;
+    std::deque<std::pair<std::vector<std::wstring>, bool>> deleteQueue;  // confirmed by the user, waiting for the index
     int treeTop = 0, typeTop = 0, fileTop = 0;
     int sortCol = 3; bool sortDesc = true;
     float colW[9] = {360, 96, 84, 84, 76, 76, 68, 132, 64};
@@ -268,6 +284,8 @@ public:
     std::vector<uint32_t> SelectionRoots() const;
     void DeleteSelection(bool permanent);
     void NextDelete();
+    void DeletePaths(const std::vector<std::wstring>& paths, bool permanent);
+    void StartDelete(const std::vector<std::wstring>& paths, bool permanent);
     void EditPath();
     void NavigatePath(std::wstring path);
     void OnPathCheck(PathCheck* result);
@@ -302,7 +320,7 @@ public:
     void ContextMenu(uint32_t node, POINT screen);
     void Delete(uint32_t node, bool permanent);
     void OnDeleteDone(DelResult* r);
-    void PruneFiles();
+    void PruneFiles(bool now = true);
     void ShowInExplorer(uint32_t node);
     void OpenItem(uint32_t node);  // the file itself with its default program (folders: show in Explorer)
     void CopyPath(uint32_t node);
@@ -465,6 +483,7 @@ void App::RefreshDisks() {
     OnDiskRefresh();
     std::vector<std::wstring> roots, space;
     if (model) for (auto& v : model->vols) roots.push_back(v.root);
+    for (auto& j : jobs) if (!j->cancel.load()) roots.push_back(j->target);  // from the start of a scan: nothing falls between scan and watch
     for (auto& d : drives) if (d.type == DRIVE_FIXED || d.type == DRIVE_REMOVABLE)
         space.push_back(std::wstring(1, d.letter) + L":\\");
     for (auto& root : roots) if (root.size() < 3 || root[1] != L':') space.push_back(root);
@@ -481,6 +500,139 @@ void App::QueueRescan(const std::wstring& path) {
     }
 }
 
+static bool Under(const std::wstring& path, const std::wstring& root) {
+    return !root.empty() && path.size() >= root.size() && _wcsnicmp(path.c_str(), root.c_str(), root.size()) == 0 &&
+           (path.size() == root.size() || root.back() == L'\\' || path[root.size()] == L'\\');
+}
+
+static std::wstring LowerName(std::wstring s) { CharLowerBuffW(s.data(), (DWORD)s.size()); return s; }
+
+uint32_t App::FindExact(const std::wstring& p) const {
+    uint32_t i = FindByPath(p);
+    return i != NONE && _wcsicmp(model->Path(i).c_str(), p.c_str()) == 0 ? i : NONE;
+}
+
+uint32_t App::ChangeChild(const std::wstring& name) {
+    const uint32_t* k = model->Kids(changeDirNode);
+    const uint32_t count = model->n[changeDirNode].count;
+    if (count > 64 && !changeKidsReady) {  // big folders: one pass instead of one per change
+        for (uint32_t c = 0; c < count; c++) if (model->Live(k[c])) changeKids[LowerName(std::wstring(model->Name(k[c])))] = k[c];
+        changeKidsReady = true;
+    }
+    if (changeKidsReady) { auto it = changeKids.find(LowerName(name)); return it != changeKids.end() && model->Live(it->second) ? it->second : NONE; }
+    for (uint32_t c = 0; c < count; c++) {
+        auto nm = model->Name(k[c]);
+        if (model->Live(k[c]) && nm.size() == name.size() && _wcsnicmp(nm.data(), name.data(), name.size()) == 0) return k[c];
+    }
+    return NONE;
+}
+
+// Brings one path of the model in line with the disk. True when something visible changed.
+bool App::ApplyChange(const DiskChange& c) {
+    const size_t cut = c.path.find_last_of(L'\\');
+    if (cut == std::wstring::npos) return false;
+    for (auto& v : model->vols) if (_wcsicmp(v.root.c_str(), c.path.c_str()) == 0) {  // the scanned folder itself
+        if (c.exists && !model->Live(v.node)) QueueRescan(v.root);  // it came back
+        if (c.exists || !model->Live(v.node) || !Gone(LongPath(c.path))) return false;
+        model->Remove(v.node); bub.packs.clear();
+        return true;
+    }
+    std::wstring dir = c.path.substr(0, cut), name = c.path.substr(cut + 1);
+    if (dir.size() == 2 && dir[1] == L':') dir += L'\\';
+    if (name.empty()) return false;
+    if (changeDirNode == NONE || !model->Live(changeDirNode) || _wcsicmp(dir.c_str(), changeDir.c_str()) != 0) {
+        changeDir = dir; changeDirNode = FindExact(dir); changeKids.clear(); changeKidsReady = false;
+    }
+    if (changeDirNode == NONE) {
+        // its folder is unknown too (it appeared unnoticed): ask for the folder with everything inside
+        if (c.exists) for (auto& v : model->vols) if (Under(dir, v.root)) {
+            if (model->Live(v.node)) diskRefresh.Touch(dir, true); else QueueRescan(v.root);
+            break;
+        }
+        return false;
+    }
+    const uint32_t parent = changeDirNode;
+    uint32_t i = ChangeChild(name);
+    const bool dirNow = (c.flags & NF_DIR) != 0;
+    int64_t delta = 0;
+    bool changed = false;
+    if (i != NONE && (!c.exists || model->IsDir(i) != dirNow)) {
+        if (!c.exists && !Gone(LongPath(c.path))) return false;  // it is back: its own notification follows
+        delta -= (int64_t)model->n[i].alloc;
+        model->Remove(i);
+        i = NONE; changed = true;
+    }
+    if (c.exists && i == NONE) {
+        i = model->Add(parent, name, c.flags, c.size, c.alloc, c.mtime);
+        if (i != NONE) {
+            expanded.resize(model->n.size(), 0);
+            if (changeKidsReady) changeKids[LowerName(name)] = i;
+            delta += (int64_t)model->n[i].alloc; changed = true;
+        }
+    } else if (c.exists && !dirNow && (model->n[i].size != c.size || (model->n[i].alloc && model->n[i].alloc != c.alloc))) {
+        // a big file with nothing allocated is an extra hard link: its space is counted under another name
+        const uint64_t alloc = model->n[i].alloc == 0 && model->n[i].size > 4096 ? 0 : c.alloc;
+        delta += (int64_t)alloc - (int64_t)model->n[i].alloc;
+        model->Resize(i, c.size, alloc, c.mtime);
+        changed = true;
+    }
+    else if (c.listed && i != NONE) {
+        // The folder was replaced or not fully known: what it held before may be gone without a word.
+        std::vector<uint32_t> known{i};
+        for (size_t q = 0; q < known.size() && known.size() < 50000; q++) {
+            const uint32_t* k = model->Kids(known[q]);
+            if (model->IsDir(known[q])) for (uint32_t j = 0; j < model->n[known[q]].count; j++) if (model->Live(k[j])) known.push_back(k[j]);
+        }
+        if (known.size() >= 50000) QueueRescan(c.path);
+        else for (size_t q = 1; q < known.size(); q++) diskRefresh.Touch(model->Path(known[q]), false);
+    }
+    if (changed) {
+        MarkMoved(i != NONE ? i : parent);
+        // repack only the bubbles this really moves, so a growing log file does not shake the whole map
+        bub.packs.erase(parent);
+        const uint64_t d = (uint64_t)(delta < 0 ? -delta : delta);
+        for (uint32_t p = model->n[parent].parent; p != NONE && d * 200 > model->n[p].alloc; p = model->n[p].parent) { bub.packs.erase(p); if (p == 0) break; }
+    }
+    return changed;
+}
+
+// Its size changed, and so did every folder above it: all of them need a new place in the Files list.
+void App::MarkMoved(uint32_t node) {
+    for (uint32_t p = node; p != NONE && p != 0 && !(model->n[p].flags & NF_VOLROOT); p = model->n[p].parent)
+        if (model->Live(p) && !(model->n[p].flags & NF_MOVED)) { model->n[p].flags |= NF_MOVED; filesAdded.push_back(p); }
+}
+
+void App::BumpMap(bool now) {
+    // the other maps are laid out as a whole: background changes redraw them at most every 1.5 s
+    if (now || NowSec() - mapBumpAt >= 1.5) { modelVer++; mapBumpAt = NowSec(); KillTimer(hwnd, 4); }
+    else SetTimer(hwnd, 4, 1500, nullptr);
+}
+
+// After something disappeared: keep the cursor in place, on the next item (or the previous one), like Explorer.
+void App::MoveSelection() {
+    if (!model || sel == NONE || sel == 0 || model->Live(sel)) return;
+    uint32_t next = NONE;
+    if (leftTab == 1 && fileSel >= 0 && fileSel < (int)fileRows.size()) {
+        for (size_t i = fileSel; i < fileRows.size() && next == NONE; i++) if (model->Live(fileRows[i])) next = fileRows[i];
+        for (int i = fileSel; i-- > 0 && next == NONE;) if (model->Live(fileRows[i])) next = fileRows[i];
+    } else if (int r = RowOf(sel); r >= 0) {
+        const int depth = rows[r].depth;
+        for (size_t i = (size_t)r + 1; i < rows.size() && rows[i].depth >= depth && next == NONE; i++)
+            if (rows[i].depth == depth && model->Live(rows[i].node)) next = rows[i].node;
+        for (int i = r; i-- > 0 && rows[i].depth >= depth && next == NONE;)
+            if (rows[i].depth == depth && model->Live(rows[i].node)) next = rows[i].node;
+    }
+    if (next == NONE) { next = sel; while (next != NONE && next != 0 && !model->Live(next)) next = model->n[next].parent; }
+    sel = next; selectionAnchor = next;
+}
+
+void App::RefreshRows() {
+    uint32_t top = NONE;  // keep the same line at the top of the list
+    if (treeTop > 0) for (size_t i = treeTop; i < rows.size(); i++) if (model->Live(rows[i].node)) { top = rows[i].node; break; }
+    BuildRows();
+    if (top != NONE) if (int r = RowOf(top); r >= 0) treeTop = r;
+}
+
 void App::OnDiskRefresh() {
     auto batch = diskRefresh.Take();
     for (auto& s : batch.spaces) {
@@ -490,61 +642,71 @@ void App::OnDiskRefresh() {
             d.total = s.total; d.freeBytes = s.freeBytes;
         }
     }
-    for (auto& p : batch.removedPaths) deferredDeletes.push_back(std::move(p));
-    for (auto& p : batch.rescanRoots) if (std::find(diskChanges.rescanRoots.begin(), diskChanges.rescanRoots.end(), p) == diskChanges.rescanRoots.end()) diskChanges.rescanRoots.push_back(std::move(p));
-    if (deferredDeletes.size() > 128) {
-        for (const auto& path : deferredDeletes) QueueRescan(path);
-        deferredDeletes.clear();
+    auto& changes = diskChanges.changes;
+    changes.insert(changes.end(), std::make_move_iterator(batch.changes.begin()), std::make_move_iterator(batch.changes.end()));
+    if (model) for (auto& r : batch.rescanRoots) for (auto& v : model->vols) if (Under(v.root, r) || Under(r, v.root)) QueueRescan(v.root);
+    auto later = [&](const std::wstring& r) { auto& q = diskChanges.rescanRoots; if (std::find(q.begin(), q.end(), r) == q.end()) q.push_back(r); };
+    if (!model) for (auto& r : batch.rescanRoots) later(r);
+    if (changes.size() > 400000) {
+        if (model) for (auto& c : changes) QueueRescan(c.path);
+        for (auto& j : jobs) later(j->target);
+        changes.clear();
     }
-    std::erase_if(deferredDeletes, [&](const std::wstring& path) {
-        return std::any_of(diskChanges.rescanRoots.begin(), diskChanges.rescanRoots.end(), [&](const std::wstring& root) {
-            return !root.empty() && path.size() >= root.size() && _wcsnicmp(path.c_str(), root.c_str(), root.size()) == 0 &&
-                   (path.size() == root.size() || root.back() == L'\\' || path[root.size()] == L'\\');
-        });
-    });
-    if (building || !filesDone.load()) { SetTimer(hwnd, 3, 30, nullptr); Invalidate(); return; }
+    // While anything reads or replaces the model the changes wait; they are applied to the new one afterwards.
+    const bool waiting = !changes.empty() || !diskChanges.rescanRoots.empty();
+    if (building || !filesDone.load() || filterActive) { if (waiting || building) SetTimer(hwnd, 3, 60, nullptr); Invalidate(); return; }
     if (model) {
         for (auto& s : diskChanges.spaces) for (auto& v : model->vols) {
             if (_wcsicmp(v.root.c_str(), s.root.c_str()) == 0 || (s.root.size() == 3 && v.root.size() >= 3 && _wcsnicmp(v.root.c_str(), s.root.c_str(), 3) == 0)) {
                 v.total = s.total; v.freeBytes = s.freeBytes;
             }
         }
-        if (!deferredDeletes.empty()) StopSearch();
-        bool changed = false;
-        size_t processed = 0;
-        const double until = NowSec() + .008;
-        for (; processed < deferredDeletes.size(); ++processed) {
-            if (processed && NowSec() > until) break;
-            const auto& p = deferredDeletes[processed];
-            uint32_t i = FindByPath(p);
-            if (i == NONE || _wcsicmp(model->Path(i).c_str(), p.c_str()) != 0) continue;
-            if (Gone(LongPath(p))) { model->Remove(i); changed = true; }
+        diskChanges.spaces.clear();
+        if (!changes.empty() && jobs.empty()) {
+            StopSearch();
+            if (filesThread.joinable()) filesThread.join();
+            bool changed = false;
+            size_t processed = 0;
+            const double until = NowSec() + .020;
+            changeDirNode = NONE; changeKids.clear(); changeKidsReady = false;
+            for (; processed < changes.size(); ++processed) {
+                if ((processed & 15) == 15 && NowSec() > until) break;
+                changed |= ApplyChange(changes[processed]);
+            }
+            changes.erase(changes.begin(), changes.begin() + processed);
+            if (changed) {
+                BumpMap(false);
+                MoveSelection();
+                RefreshRows(); PruneFiles(false); SyncFilesSoon();
+            }
         }
-        deferredDeletes.erase(deferredDeletes.begin(), deferredDeletes.begin() + processed);
-        if (changed) {
-            modelVer++; bub.packs.clear();
-            while (sel != NONE && sel != 0 && !model->Live(sel)) sel = model->n[sel].parent;
-            BuildRows(); PruneFiles();
+        if (jobs.empty()) {
+            std::vector<std::wstring> postponed;
+            for (auto& root : std::exchange(diskChanges.rescanRoots, {})) {
+                if (std::none_of(model->vols.begin(), model->vols.end(), [&](auto& v) { return _wcsicmp(v.root.c_str(), root.c_str()) == 0; })) continue;
+                auto it = autoScanAt.find(root);
+                if (it != autoScanAt.end() && NowSec() - it->second < 20) { postponed.push_back(root); continue; }  // a busy disk must not rescan in a loop
+                autoScanAt[root] = NowSec();
+                std::erase_if(changes, [&](const DiskChange& c) { return Under(c.path, root); });
+                StartScan(root);
+            }
+            for (auto& r : postponed) later(r);
         }
     }
-    diskChanges.spaces.clear();
-    if (jobs.empty() && !diskChanges.rescanRoots.empty()) {
-        auto roots = std::move(diskChanges.rescanRoots); diskChanges.rescanRoots.clear();
-        for (auto& root : roots) StartScan(root);
-    }
-    if (!diskChanges.rescanRoots.empty() || !deferredDeletes.empty()) SetTimer(hwnd, 3, 30, nullptr);
+    if (!changes.empty() || !diskChanges.rescanRoots.empty()) SetTimer(hwnd, 3, !changes.empty() && jobs.empty() ? 30 : 300, nullptr);
     Invalidate();
 }
 
 void App::BackgroundTick() {
     if (!filesDone.load()) return;
+    if (pendingModel) OnModel(pendingModel.release());
+    if (building || !filesDone.load()) return;
     auto deletes = std::move(pendingDeleteResults);
     pendingDeleteResults.clear();
     for (auto& r : deletes) OnDeleteDone(r.release());
-    if (pendingModel) OnModel(pendingModel.release());
-    if (!building) OnDiskRefresh();
-    if (!pendingDeletes && !deleteQueue.empty() && !building) NextDelete();
-    if (!pendingModel && pendingDeleteResults.empty() && !building && filesDone.load() && diskChanges.rescanRoots.empty() && deferredDeletes.empty() && deleteQueue.empty()) KillTimer(hwnd, 3);
+    NextDelete();
+    OnDiskRefresh();
+    if (!pendingModel && pendingDeleteResults.empty() && !building && filesDone.load() && diskChanges.rescanRoots.empty() && diskChanges.changes.empty() && deleteQueue.empty()) KillTimer(hwnd, 3);
 }
 
 // ================= scanning =================
@@ -559,6 +721,7 @@ void App::StartScan(const std::wstring& targetIn) {
     Job* jp = j.get();
     HWND h = hwnd;
     j->th = std::thread([jp, h] {
+        Sleep(20);  // the disk watch for this target starts first
         jp->res = ScanTarget(jp->target, false, &jp->prog, &jp->note, 0, &jp->cancel);
         if (jp->res) for (auto& n : jp->res->nodes) {
             if (jp->cancel.load()) break;
@@ -569,6 +732,7 @@ void App::StartScan(const std::wstring& targetIn) {
     });
     jobs.push_back(std::move(j));
     SetTimer(hwnd, 1, 60, nullptr);
+    RefreshDisks();
     Invalidate();
 }
 
@@ -593,6 +757,7 @@ void App::OnScanDone() {
     }
     if (jobs.empty()) KillTimer(hwnd, 1);
     if (any) RequestBuild();
+    else RefreshDisks();
     Invalidate();
 }
 
@@ -673,6 +838,9 @@ void App::OnModel(Model* nm) {
     std::vector<std::wstring> expPaths;
     if (model)
         for (auto& r : rows) if (expanded[r.node]) expPaths.push_back(model->Path(r.node));
+    std::vector<std::wstring> pickedPaths;
+    if (model && picked.size() <= 5000) for (uint32_t i : picked) if (model->Live(i)) pickedPaths.push_back(model->Path(i));
+    const std::wstring topPath = model && treeTop > 0 && treeTop < (int)rows.size() ? model->Path(rows[treeTop].node) : L"";
     if (filesThread.joinable()) filesThread.join();  // it reads the old model
     StopSearch();
     doneQuery.clear();
@@ -682,15 +850,13 @@ void App::OnModel(Model* nm) {
     expanded.assign(model->n.size(), 0);
     for (auto& p : expPaths) { uint32_t i = FindByPath(p); if (i != NONE) expanded[i] = 1; }
     for (auto& v : model->vols) if (model->vols.size() == 1 || expPaths.empty()) expanded[v.node] = 1;
-    for (auto& p : deferredDeletes) {
-        uint32_t i = FindByPath(p);
-        if (i != NONE && model->Name(i).size() && _wcsicmp(model->Path(i).c_str(), p.c_str()) == 0 && Gone(LongPath(p))) model->Remove(i);
-    }
-    deferredDeletes.clear();
+    filesAdded.clear(); filesDirty = false; filesBuilt = false; searchInterrupted = false;
     sel = FindByPath(selPath);
     if (sel == NONE && !model->vols.empty()) sel = model->vols[0].node;
+    for (auto& p : pickedPaths) { uint32_t i = FindExact(p); if (i != NONE) picked.insert(i); }
     hover = NONE;
     BuildRows();
+    if (uint32_t t = topPath.empty() ? NONE : FindExact(topPath); t != NONE) if (int r = RowOf(t); r >= 0) treeTop = r;
     allFiles.clear(); fileRows.clear(); allMask.clear();
     if (testRun || perfMode) { BuildAllFiles(); if (leftTab == 1) ApplyFilter(); }
     else PrepareFilesAsync();
@@ -891,35 +1057,20 @@ std::vector<uint32_t> App::SelectionRoots() const {
 }
 
 void App::DeleteSelection(bool permanent) {
-    if (demoMode) { status = T(L"Демо-режим: удаление выключено", L"Demo mode: delete is disabled"); Invalidate(); return; }
-    auto roots = SelectionRoots();
-    if (roots.empty()) return;
-    if (roots.size() == 1) { Delete(roots[0], permanent); return; }
-    if (building || !filesDone.load() || pendingDeletes || !deleteQueue.empty()) {
-        status = T(L"Дождитесь текущей операции", L"Wait for the current operation"); Invalidate(); return;
-    }
     std::vector<std::wstring> paths;
-    uint64_t bytes = 0;
-    for (uint32_t i : roots) { paths.push_back(model->Path(i)); bytes += model->n[i].alloc; }
-    const std::wstring question = T(L"Выбрано объектов: ", L"Selected items: ") + FormatCount(paths.size()) +
-        L"\n" + FormatSize(bytes) + L"\n\n" + (permanent ? T(L"Удалить НАВСЕГДА, без корзины?", L"Delete PERMANENTLY, bypassing the Recycle Bin?") : T(L"Переместить в корзину?", L"Move to the Recycle Bin?"));
-    if (MessageBoxW(hwnd, question.c_str(), L"WarpTree", MB_YESNO | MB_DEFBUTTON2 | MB_ICONWARNING) != IDYES) return;
-    for (auto& path : paths) deleteQueue.emplace_back(std::move(path), permanent);
-    SetTimer(hwnd, 3, 30, nullptr);
-    NextDelete();
+    for (uint32_t i : SelectionRoots()) paths.push_back(model->Path(i));
+    DeletePaths(paths, permanent);
+}
+
+void App::Delete(uint32_t node, bool permanent) {
+    if (model && node != NONE && node != 0) DeletePaths({model->Path(node)}, permanent);
 }
 
 void App::NextDelete() {
-    if (building || !filesDone.load() || pendingDeletes) return;
-    while (!deleteQueue.empty()) {
+    // one at a time: a folder and something inside it must never be deleted by two workers at once
+    while (!deleteQueue.empty() && !pendingDeletes && model && !building && filesDone.load()) {
         auto request = std::move(deleteQueue.front()); deleteQueue.pop_front();
-        uint32_t i = FindByPath(request.first);
-        if (i == NONE || _wcsicmp(model->Path(i).c_str(), request.first.c_str()) != 0) continue;
-        const uint32_t before = pendingDeletes;
-        batchDeleteApproved = true;
-        Delete(i, request.second);
-        batchDeleteApproved = false;
-        if (pendingDeletes > before) return;
+        StartDelete(request.first, request.second);
     }
 }
 
@@ -992,10 +1143,12 @@ void App::OnFilesReady(std::pair<uint64_t, std::vector<uint32_t>>* p) {
     if (p->first != filesGeneration || filesModelGeneration != modelGen) return;
     if (filesThread.joinable()) filesThread.join();
     if (filesCancel.load()) return;
-    if (allFiles.empty()) { StopSearch(); allMask.clear(); allFiles.swap(p->second); if (pendingMask.size() == allFiles.size()) allMask.swap(pendingMask); PruneFiles(); if (filter.empty()) fileRows = allFiles; else ApplyFilter(); Invalidate(); }
+    filesBuilt = true;
+    if (allFiles.empty()) { StopSearch(); allMask.clear(); allFiles.swap(p->second); if (pendingMask.size() == allFiles.size()) allMask.swap(pendingMask); searchInterrupted = false; PruneFiles(); if (filter.empty()) fileRows = allFiles; else ApplyFilter(); Invalidate(); }
 }
 
 void App::StopSearch() {
+    if (filterActive) searchInterrupted = true;
     searchGen++;
     if (searchThread.joinable()) searchThread.join();
     {
@@ -1009,6 +1162,7 @@ void App::ApplyFilter() {
     // Runs on a worker and never blocks typing: a new key cancels the running pass. When the new text
     // only narrows the previous one ("unr" -> "unre"), it searches inside the previous results.
     StopSearch();
+    searchInterrupted = false;
     fileTop = 0; fileSel = -1;
     if (!model) return;
     if (filter.empty()) { fileRows = allFiles; doneQuery.clear(); return; }
@@ -1193,6 +1347,9 @@ void App::ContextMenu(uint32_t node, POINT pt) {
             cm->QueryInterface(IID_PPV_ARGS(&cm3));
         }
     }
+    // The list may change while the menu is open: remember what was selected, not where the cursor is.
+    std::vector<std::wstring> chosen;
+    for (uint32_t i : SelectionRoots()) chosen.push_back(model->Path(i));
     uint64_t genBefore = modelGen;
     UINT cmd = TrackPopupMenuEx(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, hwnd, nullptr);
     if (cmd >= 100 && shell) {
@@ -1220,104 +1377,197 @@ void App::ContextMenu(uint32_t node, POINT pt) {
     case 1: ShowInExplorer(node); break;
     case 2: CopyPath(node); break;
     case 3: if (view != 1) { view = 1; Layout(); } bub.FlyTo(*model, node, rcMap); Invalidate(); break;
-    case 4: if (modelGen == genBefore) DeleteSelection(false); else Delete(node, false); break;
-    case 5: if (modelGen == genBefore) DeleteSelection(true); else Delete(node, true); break;
+    case 4: DeletePaths(chosen, false); break;
+    case 5: DeletePaths(chosen, true); break;
     case 6: { int v = model->VolumeOf(node); if (v >= 0) StartScan(model->vols[v].root); } break;
     case 7: BombDelete(node); break;
     case 8: OpenItem(node); break;
     }
 }
 
-void App::Delete(uint32_t node, bool permanent) {
+void App::DeletePaths(const std::vector<std::wstring>& wanted, bool permanent) {
     if (demoMode) { status = T(L"Демо-режим: удаление выключено", L"Demo mode: delete is disabled"); Invalidate(); return; }
-    if (building) { status = T(L"Подождите секунду: идёт сборка индекса", L"One moment: the index is being built"); Invalidate(); return; }
-    if (!filesDone.load()) { filesCancel = true; status = T(L"Индекс файлов завершается, повторите удаление", L"File indexing is finishing, retry deletion"); Invalidate(); return; }
-    if (!model || node == NONE || node == 0 || (model->n[node].flags & (NF_VOLROOT | NF_PENDING))) return;
-    for (uint32_t p = node; p != NONE && p != 0; p = model->n[p].parent)
-        if (!model->Live(p) || (model->n[p].flags & NF_PENDING)) { status = T(L"Эта папка уже удаляется", L"This folder is already being deleted"); Invalidate(); return; }
-    std::wstring path = model->Path(node);
-    const Node& n = model->n[node];
-    wchar_t msg[1024];
-    if (n.flags & NF_DIR)
-        _snwprintf_s(msg, _TRUNCATE, T(L"%s\n\n%s · %s файлов · %s папок\n\n%s", L"%s\n\n%s · %s files · %s folders\n\n%s"), path.c_str(), FormatSize(n.alloc).c_str(), FormatCount(n.files).c_str(),
-                   FormatCount(n.folders).c_str(), permanent ? T(L"Удалить НАВСЕГДА, без корзины?", L"Delete PERMANENTLY, bypassing the Recycle Bin?") : T(L"Переместить в корзину?", L"Move to the Recycle Bin?"));
-    else
-        _snwprintf_s(msg, _TRUNCATE, L"%s\n\n%s\n\n%s", path.c_str(), FormatSize(n.alloc).c_str(), permanent ? T(L"Удалить НАВСЕГДА, без корзины?", L"Delete PERMANENTLY, bypassing the Recycle Bin?") : T(L"Переместить в корзину?", L"Move to the Recycle Bin?"));
-    bool autoYes = testRun && !delTestRoot.empty() && _wcsnicmp(path.c_str(), delTestRoot.c_str(), delTestRoot.size()) == 0;
-    if (!autoYes && !batchDeleteApproved && MessageBoxW(hwnd, msg, T(L"WarpTree: удаление", L"WarpTree: delete"), MB_YESNO | (permanent ? MB_ICONWARNING | MB_DEFBUTTON2 : MB_ICONQUESTION)) != IDYES) return;
-    if (building || !filesDone.load()) { status = T(L"Индекс обновился, повторите удаление", L"The index was refreshed, delete again"); Invalidate(); return; }
-    {
-        uint32_t again = FindByPath(path);
-        if (again == NONE || _wcsicmp(model->Path(again).c_str(), path.c_str()) != 0) { status = T(L"Объект уже исчез из индекса", L"This item is already gone from the index"); Invalidate(); return; }
-        node = again;
+    if (!model) return;
+    std::vector<std::wstring> paths;
+    uint64_t bytes = 0; uint32_t only = NONE;
+    for (auto& p : wanted) {
+        const uint32_t i = FindExact(p);
+        if (i == NONE || i == 0 || !model->Live(i) || (model->n[i].flags & NF_VOLROOT)) continue;
+        bool busy = false;
+        for (uint32_t a = i; a != NONE && a != 0; a = model->n[a].parent) busy |= (model->n[a].flags & NF_PENDING) != 0;
+        if (busy) { status = T(L"Уже удаляется: ", L"Already being deleted: ") + p; continue; }
+        paths.push_back(p); bytes += model->n[i].alloc; only = i;
     }
+    if (paths.empty()) { Invalidate(); return; }
+    const wchar_t* ask = permanent ? T(L"Удалить НАВСЕГДА, без корзины?", L"Delete PERMANENTLY, bypassing the Recycle Bin?") : T(L"Переместить в корзину?", L"Move to the Recycle Bin?");
+    std::wstring msg;
+    if (paths.size() == 1) {
+        const Node& n = model->n[only];
+        msg = paths[0] + L"\n\n" + FormatSize(n.alloc);
+        if (n.flags & NF_DIR) msg += L" · " + FormatCount(n.files) + T(L" файлов · ", L" files · ") + FormatCount(n.folders) + T(L" папок", L" folders");
+    } else {
+        msg = T(L"Выбрано объектов: ", L"Selected items: ") + FormatCount(paths.size()) + L" · " + FormatSize(bytes) + L"\n";
+        for (size_t i = 0; i < paths.size() && i < 8; i++) msg += L"\n" + paths[i];
+        if (paths.size() > 8) msg += T(L"\n… и ещё ", L"\n… and ") + FormatCount(paths.size() - 8) + T(L"", L" more");
+    }
+    msg += std::wstring(L"\n\n") + ask;
+    bool autoYes = paths.size() == 1 && testRun && !delTestRoot.empty() && _wcsnicmp(paths[0].c_str(), delTestRoot.c_str(), delTestRoot.size()) == 0;
+    if (!autoYes && MessageBoxW(hwnd, msg.c_str(), T(L"WarpTree: удаление", L"WarpTree: delete"), MB_YESNO | (permanent ? MB_ICONWARNING | MB_DEFBUTTON2 : MB_ICONQUESTION)) != IDYES) return;
+    deleteQueue.emplace_back(std::move(paths), permanent);
+    if (building || !filesDone.load() || pendingDeletes) {
+        status = pendingDeletes ? T(L"Удалю сразу после текущего удаления", L"Will delete right after the current one") : T(L"Удалю сразу, как достроится индекс", L"Will delete as soon as the index is ready");
+        SetTimer(hwnd, 3, 30, nullptr); Invalidate();
+    } else NextDelete();
+}
+
+static void NoteFailure(DelResult& r, const std::wstring& path, DWORD error) {
+    r.failed++;
+    if (r.errorPath.empty()) { r.errorPath = path; r.error = error; }
+}
+
+static bool IsLink(const WIN32_FIND_DATAW& fd) {
+    return (fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) && IsReparseTagNameSurrogate(fd.dwReserved0);  // stands for another place; cloud folders do not
+}
+
+// Removes what is really inside a folder now, including things the index has not seen. Links are removed, never followed.
+static void DeleteTree(const std::wstring& top, DelResult& r) {
+    auto erase = [&](const std::wstring& p, bool folder, bool report) {
+        auto once = [&] { return folder ? RemoveDirectoryW(p.c_str()) : DeleteFileW(p.c_str()); };
+        if (once()) return;
+        DWORD e = GetLastError();
+        const DWORD a = GetFileAttributesW(p.c_str());
+        if (a != INVALID_FILE_ATTRIBUTES && (a & FILE_ATTRIBUTE_READONLY)) {
+            SetFileAttributesW(p.c_str(), a & ~FILE_ATTRIBUTE_READONLY);
+            if (once()) return;
+            e = GetLastError();
+        }
+        if (report && e != ERROR_FILE_NOT_FOUND && e != ERROR_PATH_NOT_FOUND) NoteFailure(r, p, e);
+    };
+    std::vector<std::wstring> dirs{top};
+    for (size_t at = 0; at < dirs.size(); at++) {
+        WIN32_FIND_DATAW fd;
+        HANDLE h = FindFirstFileExW((dirs[at] + L"\\*").c_str(), FindExInfoBasic, &fd, FindExSearchNameMatch, nullptr, FIND_FIRST_EX_LARGE_FETCH);
+        if (h == INVALID_HANDLE_VALUE) continue;
+        do {
+            if (wcscmp(fd.cFileName, L".") == 0 || wcscmp(fd.cFileName, L"..") == 0) continue;
+            std::wstring p = dirs[at] + L"\\" + fd.cFileName;
+            const bool folder = (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+            if (folder && !IsLink(fd)) dirs.push_back(std::move(p));
+            else erase(p, folder, true);
+        } while (FindNextFileW(h, &fd));
+        FindClose(h);
+    }
+    // parents were listed before their children; a folder that is merely not empty has its reason noted already
+    for (size_t k = dirs.size(); k-- > 0;) erase(dirs[k], true, r.failed == 0);
+}
+
+void App::StartDelete(const std::vector<std::wstring>& paths, bool permanent) {
+    auto res = std::make_unique<DelResult>();
+    res->modelGen = modelGen; res->permanent = permanent;
     StopSearch();
     if (filesThread.joinable()) filesThread.join();
-    model->n[node].flags |= NF_PENDING;
+    for (auto& p : paths) {
+        const uint32_t i = FindExact(p);
+        if (i == NONE || i == 0 || (model->n[i].flags & (NF_VOLROOT | NF_PENDING))) continue;
+        model->n[i].flags |= NF_PENDING;
+        res->items.push_back({i, p, model->n[i].alloc});
+        res->objects += model->IsDir(i) ? (size_t)model->n[i].files + model->n[i].folders + 1 : 1;
+    }
+    if (searchInterrupted) ApplyFilter();
+    if (res->items.empty()) { status = T(L"Объект уже исчез с диска", L"This item is already gone"); Invalidate(); return; }
     deleteStarted = true;
     pendingDeletes++;
-    modelVer++;
-    auto* res = new DelResult{modelGen, permanent, node, false};
-    res->path = path;
+    BumpMap(true);
     HWND h = hwnd;
+    auto finish = [h](std::unique_ptr<DelResult> r, double t0) {
+        for (auto& it : r->items) it.ok = Gone(LongPath(it.path));
+        r->seconds = NowSec() - t0;
+        auto* raw = r.release();
+        if (!PostMessageW(h, WM_DELDONE, 0, (LPARAM)raw)) delete raw;
+    };
     if (!permanent) {
-        std::thread([res, h] {
+        // one shell operation for the whole selection: one undo step and no pause between items
+        std::thread([res = std::move(res), h, finish]() mutable {
             double t0 = NowSec();
             CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
-            ComPtr<IFileOperation> op;
-            if (SUCCEEDED(CoCreateInstance(CLSID_FileOperation, nullptr, CLSCTX_ALL, IID_PPV_ARGS(&op)))) {
-                op->SetOwnerWindow(h);
-                op->SetOperationFlags(FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_WANTNUKEWARNING | FOFX_RECYCLEONDELETE);
-                ComPtr<IShellItem> it;
-                if (SUCCEEDED(SHCreateItemFromParsingName(res->path.c_str(), nullptr, IID_PPV_ARGS(&it)))) {
-                    op->DeleteItem(it.Get(), nullptr);
-                    op->PerformOperations();
+            {
+                ComPtr<IFileOperation> op;
+                if (SUCCEEDED(CoCreateInstance(CLSID_FileOperation, nullptr, CLSCTX_ALL, IID_PPV_ARGS(&op)))) {
+                    op->SetOwnerWindow(h);
+                    op->SetOperationFlags(FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_WANTNUKEWARNING | FOFX_RECYCLEONDELETE);
+                    bool any = false;
+                    for (auto& i : res->items) {
+                        ComPtr<IShellItem> it;
+                        if (SUCCEEDED(SHCreateItemFromParsingName(i.path.c_str(), nullptr, IID_PPV_ARGS(&it))) && SUCCEEDED(op->DeleteItem(it.Get(), nullptr))) any = true;
+                    }
+                    if (any) op->PerformOperations();
                 }
             }
-            op.Reset();
             CoUninitialize();
-            res->ok = Gone(LongPath(res->path));
-            res->seconds = NowSec() - t0;
-            PostMessageW(h, WM_DELDONE, 0, (LPARAM)res);
+            for (auto& i : res->items) {
+                const std::wstring lp = LongPath(i.path);
+                if (Gone(lp)) continue;
+                DWORD e = i.path.size() >= MAX_PATH ? ERROR_FILENAME_EXCED_RANGE : ERROR_CANCELLED;
+                HANDLE probe = CreateFileW(lp.c_str(), DELETE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+                if (probe == INVALID_HANDLE_VALUE) e = GetLastError(); else CloseHandle(probe);
+                NoteFailure(*res, i.path, e);
+            }
+            finish(std::move(res), t0);
         }).detach();
         Invalidate();
         return;
     }
-    // Permanent: we already know every file under the node from the index, so delete them in parallel.
+    // Permanent: we already know every file under the nodes from the index, so delete them in parallel.
     struct Item { uint32_t node; uint16_t depth; std::wstring path; };
-    std::vector<Item> files, dirs;
-    std::vector<std::pair<uint32_t, uint16_t>> st{{node, 0}};
-    std::vector<std::wstring> paths;  // parallel to stack items
-    std::vector<std::wstring> pst{LongPath(path)};
+    std::vector<Item> files, dirs, st;
+    for (auto& it : res->items) st.push_back({it.node, 0, LongPath(it.path)});
     while (!st.empty()) {
-        auto [c, d] = st.back(); st.pop_back();
-        std::wstring p = std::move(pst.back()); pst.pop_back();
-        if (!model->Live(c)) continue;
-        if (model->n[c].flags & NF_DIR) {
-            if (!(model->n[c].flags & NF_REPARSE)) {
-                const uint32_t* k = model->Kids(c);
-                for (uint32_t j = 0; j < model->n[c].count; j++) {
+        Item c = std::move(st.back()); st.pop_back();
+        if (!model->Live(c.node)) continue;
+        if (model->n[c.node].flags & NF_DIR) {
+            if (!(model->n[c.node].flags & NF_REPARSE)) {
+                const uint32_t* k = model->Kids(c.node);
+                for (uint32_t j = 0; j < model->n[c.node].count; j++) {
                     if (!model->Live(k[j])) continue;
                     auto nm = model->Name(k[j]);
-                    st.push_back({k[j], (uint16_t)(d + 1)});
-                    std::wstring cp = p; cp += L'\\'; cp.append(nm.data(), nm.size());
-                    pst.push_back(std::move(cp));
+                    std::wstring cp = c.path; cp += L'\\'; cp.append(nm.data(), nm.size());
+                    st.push_back({k[j], (uint16_t)(c.depth + 1), std::move(cp)});
                 }
             }
-            dirs.push_back({c, d, std::move(p)});
-        } else files.push_back({c, d, std::move(p)});
+            dirs.push_back(std::move(c));
+        } else files.push_back(std::move(c));
     }
-    std::thread([res, h, files = std::move(files), dirs = std::move(dirs)]() mutable {
+    std::thread([res = std::move(res), finish, files = std::move(files), dirs = std::move(dirs)]() mutable {
         double t0 = NowSec();
+        // The index may be older than the disk: a folder that has become a link since then leads somewhere else.
+        // Nothing listed below it may be touched; the link itself is removed as a link.
+        std::vector<uint8_t> link(dirs.size(), 0);
+        ParallelFor(dirs.size(), [&](size_t i) {
+            const DWORD a = GetFileAttributesW(dirs[i].path.c_str());
+            if (a == INVALID_FILE_ATTRIBUTES || !(a & FILE_ATTRIBUTE_REPARSE_POINT)) return;
+            WIN32_FIND_DATAW fd{};
+            HANDLE f = FindFirstFileW(dirs[i].path.c_str(), &fd);
+            if (f != INVALID_HANDLE_VALUE) FindClose(f);
+            link[i] = f == INVALID_HANDLE_VALUE || IsLink(fd);
+        }, 16);
+        std::vector<std::wstring> links;
+        for (size_t i = 0; i < dirs.size(); i++) if (link[i]) links.push_back(dirs[i].path + L"\\");
+        if (!links.empty()) {
+            auto beyond = [&](const Item& x) { return std::any_of(links.begin(), links.end(), [&](const std::wstring& l) { return x.path.size() > l.size() && _wcsnicmp(x.path.c_str(), l.c_str(), l.size()) == 0; }); };
+            std::erase_if(files, beyond); std::erase_if(dirs, beyond);
+        }
         std::vector<uint8_t> okF(files.size(), 0), okD(dirs.size(), 0);
+        std::vector<DWORD> err(files.size(), 0);
         ParallelFor(files.size(), [&](size_t i) {
             const wchar_t* p = files[i].path.c_str();
             if (DeleteFileW(p)) { okF[i] = 1; return; }
+            err[i] = GetLastError();
+            if (err[i] == ERROR_FILE_NOT_FOUND || err[i] == ERROR_PATH_NOT_FOUND) { okF[i] = 1; return; }
             DWORD a = GetFileAttributesW(p);
             if (a != INVALID_FILE_ATTRIBUTES && (a & FILE_ATTRIBUTE_READONLY)) {
                 SetFileAttributesW(p, a & ~FILE_ATTRIBUTE_READONLY);
-                if (DeleteFileW(p)) okF[i] = 1;
-            } else if (a == INVALID_FILE_ATTRIBUTES && (GetLastError() == ERROR_FILE_NOT_FOUND || GetLastError() == ERROR_PATH_NOT_FOUND)) okF[i] = 1;
+                if (DeleteFileW(p)) okF[i] = 1; else err[i] = GetLastError();
+            }
         }, 16);
         // directories deepest first, one depth level at a time
         std::vector<size_t> order(dirs.size());
@@ -1337,28 +1587,101 @@ void App::Delete(uint32_t node, bool permanent) {
             }, 16);
             s = e;
         }
-        for (size_t i = 0; i < files.size(); i++) { if (okF[i]) res->removedFiles.push_back(files[i].node); else res->failed++; }
-        for (size_t q = 0; q < order.size(); q++) { size_t i = order[q]; if (okD[i]) res->removedDirs.push_back(dirs[i].node); else res->failed++; }
-        res->ok = res->failed == 0;
-        res->seconds = NowSec() - t0;
-        PostMessageW(h, WM_DELDONE, 0, (LPARAM)res);
+        for (size_t i = 0; i < files.size(); i++) if (okF[i]) res->removedFiles.push_back(files[i].node);
+        for (size_t q = 0; q < order.size(); q++) if (okD[order[q]]) res->removedDirs.push_back(dirs[order[q]].node);
+        // A folder that is still there holds files newer than the index, or something refused: finish from the disk itself.
+        for (size_t i = 0; i < files.size(); i++) if (!okF[i] && files[i].depth == 0) NoteFailure(*res, files[i].path, err[i]);
+        for (size_t i = 0; i < dirs.size(); i++) {
+            if (okD[i] || dirs[i].depth != 0) continue;
+            WIN32_FIND_DATAW fd{};
+            HANDLE f = FindFirstFileW(dirs[i].path.c_str(), &fd);
+            if (f == INVALID_HANDLE_VALUE) { NoteFailure(*res, dirs[i].path, GetLastError()); continue; }
+            FindClose(f);
+            if (IsLink(fd)) NoteFailure(*res, dirs[i].path, ERROR_ACCESS_DENIED);
+            else DeleteTree(dirs[i].path, *res);
+        }
+        if (res->errorPath.rfind(L"\\\\?\\", 0) == 0) res->errorPath.erase(0, 4);
+        finish(std::move(res), t0);
     }).detach();
     Invalidate();
 }
 
-void App::PruneFiles() {
+// Background changes reach the (possibly huge) Files list only while it is shown, and not more often than the maps.
+void App::SyncFilesSoon() {
+    if (!filesDirty || leftTab != 1 || building || !filesDone.load() || filterActive) return;
+    if (NowSec() - filesSyncAt >= 1.4) SyncFiles(); else SetTimer(hwnd, 4, 1500, nullptr);
+}
+
+// The Files list after live changes: dead rows out, new and resized ones to their place by size.
+void App::SyncFiles() {
+    if (building) { filesDirty = true; return; }  // the builder reads node flags; a new model is coming anyway
+    StopSearch();                                 // a cancelled search may still be reading the lists
+    filesDirty = false; filesSyncAt = NowSec();
+    if (!model || (allFiles.empty() && !filesBuilt)) return;  // not built yet: filesAdded waits for the full pass
+    const Model& m = *model;
+    const bool masked = allMask.size() == allFiles.size();
+    auto keep = [&](uint32_t i) { return (m.n[i].flags & (NF_LIVE | NF_DELETED | NF_MOVED)) == NF_LIVE; };
+    auto compact = [&](std::vector<uint32_t>& list, std::vector<uint64_t>* mask) {
+        const size_t B = 65536, blocks = (list.size() + B - 1) / B;
+        std::vector<size_t> kept(blocks);
+        ParallelFor(blocks, [&](size_t b) {
+            size_t w = b * B;
+            for (size_t r = b * B, e = std::min(list.size(), r + B); r < e; r++) if (keep(list[r])) { list[w] = list[r]; if (mask) (*mask)[w] = (*mask)[r]; w++; }
+            kept[b] = w - b * B;
+        });
+        size_t w = 0;
+        for (size_t b = 0; b < blocks; b++) {
+            if (w != b * B) {
+                std::memmove(list.data() + w, list.data() + b * B, kept[b] * sizeof(uint32_t));
+                if (mask) std::memmove(mask->data() + w, mask->data() + b * B, kept[b] * sizeof(uint64_t));
+            }
+            w += kept[b];
+        }
+        list.resize(w); if (mask) mask->resize(w);
+    };
+    auto bigger = [&](uint32_t a, uint32_t b) { return m.n[a].alloc != m.n[b].alloc ? m.n[a].alloc > m.n[b].alloc : m.n[a].size > m.n[b].size; };
+    auto insert = [&](std::vector<uint32_t>& list, std::vector<uint64_t>* mask, const std::vector<uint32_t>& add) {
+        size_t from = list.size(), to = from + add.size();
+        list.resize(to); if (mask) mask->resize(to);
+        for (size_t k = add.size(); k-- > 0;) {
+            const size_t at = std::upper_bound(list.begin(), list.begin() + from, add[k], bigger) - list.begin(), tail = from - at;
+            to -= tail;
+            std::memmove(list.data() + to, list.data() + at, tail * sizeof(uint32_t));
+            if (mask) std::memmove(mask->data() + to, mask->data() + at, tail * sizeof(uint64_t));
+            from = at; to--;
+            list[to] = add[k];
+            if (mask) (*mask)[to] = NameMask(m.names.data() + m.n[add[k]].nameOff, m.n[add[k]].nameLen);
+        }
+    };
+    uint32_t top = NONE;
+    if (fileTop > 0) for (size_t i = fileTop; i < fileRows.size(); i++) if (m.Live(fileRows[i])) { top = fileRows[i]; break; }
+    const bool allRows = filter.empty() && (filesBuilt || !fileRows.empty());
+    std::vector<uint32_t> add;
+    for (uint32_t i : filesAdded) if (m.Live(i)) add.push_back(i);
+    std::sort(add.begin(), add.end(), bigger);
+    compact(allFiles, masked ? &allMask : nullptr);
+    if (!allRows) compact(fileRows, nullptr);
+    for (uint32_t i : filesAdded) model->n[i].flags &= ~NF_MOVED;
+    filesAdded.clear();
+    insert(allFiles, masked ? &allMask : nullptr, add);
+    if (!masked) allMask.clear();
+    if (allRows) fileRows = allFiles;
+    else if (!filter.empty() && !add.empty() && doneQuery == filter) {
+        std::vector<uint32_t> hits;
+        if (RunSearch(m, add.data(), add.size(), ParseQuery(m, filter), searchGen, searchGen.load(), hits, nullptr)) insert(fileRows, nullptr, hits);
+    }
+    auto place = [&](uint32_t node) { auto it = std::find(fileRows.begin(), fileRows.end(), node); return it == fileRows.end() ? -1 : (int)(it - fileRows.begin()); };
+    if (top != NONE) if (int r = place(top); r >= 0) fileTop = r;
+    if (fileSel >= 0) fileSel = sel == NONE ? -1 : place(sel);
+}
+
+void App::PruneFiles(bool now) {
     if (!model) return;
     StopSearch();
     std::erase_if(picked, [&](uint32_t i) { return !model->Live(i); });
-    fileRows.erase(std::remove_if(fileRows.begin(), fileRows.end(), [&](uint32_t i) { return !model->Live(i); }), fileRows.end());
-    if (allMask.size() == allFiles.size()) {
-        size_t w = 0;
-        for (size_t r = 0; r < allFiles.size(); r++) if (model->Live(allFiles[r])) { allFiles[w] = allFiles[r]; allMask[w] = allMask[r]; w++; }
-        allFiles.resize(w); allMask.resize(w);
-    } else {
-        allFiles.erase(std::remove_if(allFiles.begin(), allFiles.end(), [&](uint32_t i) { return !model->Live(i); }), allFiles.end());
-        allMask.clear();
-    }
+    filesDirty = true;
+    if (now) SyncFiles();
+    if (searchInterrupted) ApplyFilter();  // the search that was running starts over instead of silently ending
 }
 
 void App::CityKeys() {
@@ -1528,71 +1851,59 @@ void App::BombDelete(uint32_t node) {
     if (box >= 0 && !(city.boxes[box].b.flags & 64)) { city.DropBomb(box); Invalidate(); }
 }
 
-void App::OnDeleteDone(DelResult* r) {
+void App::OnDeleteDone(DelResult* raw) {
+    std::unique_ptr<DelResult> r(raw);
     diskRefresh.RequestSpace();
-    if (!filesDone.load()) {
-        filesCancel = true;
-        pendingDeleteResults.emplace_back(r);
+    if (building || !filesDone.load()) {  // the index is being read: apply it right after
+        pendingDeleteResults.push_back(std::move(r));
         SetTimer(hwnd, 3, 30, nullptr);
         return;
     }
-    StopSearch();
-    if (filesThread.joinable()) filesThread.join();
-    std::unique_ptr<DelResult> hold(r);
     if (pendingDeletes) pendingDeletes--;
     if (!model) return;
-    if (r->modelGen != modelGen) {
-        if (building) {
-            deferredDeletes.push_back(r->path);
-            SetTimer(hwnd, 3, 30, nullptr);
-            return;
-        }
-        uint32_t i = FindByPath(r->path);
-        if (i != NONE && _wcsicmp(model->Path(i).c_str(), r->path.c_str()) == 0) {
-            model->n[i].flags &= ~NF_PENDING;
-            if (Gone(LongPath(r->path))) model->Remove(i);
-        }
-        status = r->ok ? T(L"Удалено: ", L"Deleted: ") + r->path : T(L"Удалено не всё, нажмите F5: ", L"Not everything was deleted, press F5: ") + r->path;
-        modelVer++; bub.packs.clear(); BuildRows(); PruneFiles();
-        Invalidate();
-        return;
+    StopSearch();
+    if (filesThread.joinable()) filesThread.join();
+    const bool same = r->modelGen == modelGen;
+    uint64_t freed = 0; size_t done = 0;
+    for (auto& it : r->items) {
+        const uint32_t i = same ? it.node : FindExact(it.path);
+        if (it.ok) { done++; freed += it.alloc; }
+        if (i == NONE) continue;
+        model->n[i].flags &= ~NF_PENDING;
+        if (it.ok && Gone(LongPath(it.path))) { model->Remove(i); MarkMoved(model->n[i].parent); }
+        else diskRefresh.Touch(it.path, true);
     }
-    if (building) {
-        // the builder is reading the model: remember what disappeared and apply it to the new model
-        if (!r->permanent) { if (r->ok) deferredDeletes.push_back(r->path); }
-        else if (r->removedFiles.size() + r->removedDirs.size() > 128) { QueueRescan(r->path); SetTimer(hwnd, 3, 30, nullptr); }
-        else {
-            for (uint32_t f : r->removedFiles) deferredDeletes.push_back(model->Path(f));
-            for (uint32_t d : r->removedDirs) deferredDeletes.push_back(model->Path(d));
-        }
-        status = T(L"Удалено: ", L"Deleted: ") + r->path;
-        Invalidate();
-        return;
-    }
-    wchar_t b[512];
-    if (!r->permanent) {
-        model->n[r->node].flags &= ~NF_PENDING;
-        if (r->ok) {
-            uint64_t a = model->n[r->node].alloc;
-            model->Remove(r->node);
-            _snwprintf_s(b, _TRUNCATE, T(L"В корзину: %s (%s) за %.2f с", L"Recycled: %s (%s) in %.2f s"), r->path.c_str(), FormatSize(a).c_str(), r->seconds);
-        } else _snwprintf_s(b, _TRUNCATE, T(L"Не удалено: %s", L"Not deleted: %s"), r->path.c_str());
-    } else {
-        uint64_t a = model->n[r->node].alloc;
-        model->n[r->node].flags &= ~NF_PENDING;
+    if (same && done < r->items.size()) {
         for (uint32_t f : r->removedFiles) model->Remove(f, false);
         for (uint32_t d : r->removedDirs) model->Remove(d, false);
-        model->Reposition(r->node);  // one re-sort for the whole batch
-        _snwprintf_s(b, _TRUNCATE, T(L"Удалено навсегда: %s, %s объектов, %s за %.2f с%s", L"Deleted permanently: %s, %s items, %s in %.2f s%s"), r->path.c_str(), FormatCount(r->removedFiles.size() + r->removedDirs.size()).c_str(),
-                   FormatSize(a - model->n[r->node].alloc * (model->Live(r->node) ? 1 : 0)).c_str(), r->seconds,
-                   r->failed ? (T(L", не удалось: ", L", failed: ") + std::to_wstring(r->failed)).c_str() : L"");
+        for (auto& it : r->items) {
+            if (it.ok) continue;
+            freed += it.alloc - std::min(it.alloc, model->n[it.node].alloc);
+        }
+        std::unordered_set<uint32_t> shrunk;
+        for (auto* list : {&r->removedFiles, &r->removedDirs}) for (uint32_t i : *list) if (model->Live(model->n[i].parent)) shrunk.insert(model->n[i].parent);
+        for (uint32_t i : shrunk) { model->Reposition(i); MarkMoved(i); }
+    }
+    const std::wstring what = r->items.size() == 1 ? r->items[0].path : FormatCount(done) + T(L" из ", L" of ") + FormatCount(r->items.size());
+    wchar_t b[1024];
+    if (done == r->items.size()) {
+        _snwprintf_s(b, _TRUNCATE, r->permanent ? T(L"Удалено навсегда: %s, %s объектов, %s за %.2f с", L"Deleted permanently: %s, %s items, %s in %.2f s") : T(L"В корзину: %s, %s объектов, %s за %.2f с", L"Recycled: %s, %s items, %s in %.2f s"),
+                     what.c_str(), FormatCount(r->objects).c_str(), FormatSize(freed).c_str(), r->seconds);
+    } else {
+        const wchar_t* why = r->error == ERROR_SHARING_VIOLATION || r->error == ERROR_LOCK_VIOLATION || r->error == ERROR_USER_MAPPED_FILE ? T(L"занято другой программой", L"in use by another program")
+                           : r->error == ERROR_ACCESS_DENIED ? T(L"нет доступа или файл запущен", L"access denied or the file is running")
+                           : r->error == ERROR_FILENAME_EXCED_RANGE ? T(L"путь слишком длинный для корзины, поможет Shift+Del", L"path too long for the Recycle Bin, use Shift+Del")
+                           : r->error == ERROR_CANCELLED ? T(L"отменено", L"cancelled") : T(L"ошибка", L"error");
+        _snwprintf_s(b, _TRUNCATE, T(L"Удалено не всё (%s, осталось %s). %s: %s", L"Not everything was deleted (%s, %s left). %s: %s"), FormatSize(freed).c_str(),
+                     FormatCount(std::max<size_t>(1, r->failed)).c_str(), why, (r->errorPath.empty() ? what : r->errorPath).c_str());
     }
     status = b;
-    modelVer++;
+    BumpMap(true);
     bub.packs.clear();
-    while (sel != NONE && sel != 0 && !model->Live(sel)) sel = model->n[sel].parent;
-    BuildRows();
+    MoveSelection();
+    RefreshRows();
     PruneFiles();
+    NextDelete();
     Invalidate();
 }
 
@@ -2442,6 +2753,7 @@ void App::DrawStatus() {
 }
 
 void App::Render() {
+    SyncFilesSoon();
     double now = NowSec();
     struct RenderTimer { App* a; double t0; ~RenderTimer() { a->renderMs = (NowSec() - t0) * 1000; } } timer{this, now};
     double dt = fixedDt > 0 ? fixedDt : (lastFrame ? std::min(0.1, now - lastFrame) : 1 / 60.0);
@@ -3246,7 +3558,7 @@ void App::OnKey(WPARAM vk) {
         if (vk == VK_DOWN) { filterFocus = false; SelectRow(0); }
         return;
     }
-    if (vk == VK_F5) { if (model && sel != NONE) { int v = model->VolumeOf(sel); if (v >= 0) StartScan(model->vols[v].root); } return; }
+    if (vk == VK_F5) { if (model && sel != NONE) { int v = model->VolumeOf(sel); if (v >= 0) StartScan(model->vols[v].root); } else if (model) for (size_t v = 0; v < model->vols.size(); v++) StartScan(model->vols[v].root); return; }
     if (vk == '1' && ctrl) { view = 0; Invalidate(); return; }
     if (vk == '2' && ctrl) { view = 1; Layout(); Invalidate(); return; }
     if (vk == '3' && ctrl) { view = 2; Invalidate(); return; }
@@ -3403,7 +3715,7 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     case WM_KILLFOCUS: if (a) a->spaceDown = false; break;
     case WM_CHAR: if (a) a->OnChar((wchar_t)wp); return 0;
-    case WM_TIMER: if (a) { if (wp == 2) a->Render(); else if (wp == 3) a->BackgroundTick(); else a->Invalidate(); } return 0;
+    case WM_TIMER: if (a) { if (wp == 2) a->Render(); else if (wp == 3) a->BackgroundTick(); else if (wp == 4) { a->BumpMap(true); a->Invalidate(); } else a->Invalidate(); } return 0;
     case WM_ACTIVATE: if (a && LOWORD(wp) != WA_INACTIVE) a->diskRefresh.RequestSpace(); break;
     case WM_DISKREFRESH: if (a) a->OnDiskRefresh(); return 0;
     case WM_SCANDONE: if (a) a->OnScanDone(); return 0;

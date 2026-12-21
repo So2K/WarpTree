@@ -45,18 +45,18 @@ int main() {
         const uint64_t before = app.model->liveNodes;
         Check(DeleteFileW(first.c_str()) != FALSE, "only the generated external-delete file is removed");
         Check(Until(app, [&] { return !app.model->Live(a); }), "external deletion reaches the actual App model without manual rescan");
-        Check(app.RowOf(a) < 0 && std::find(app.fileRows.begin(), app.fileRows.end(), a) == app.fileRows.end() && app.sel != a,
+        Check(app.RowOf(a) < 0 && (app.SyncFiles(), true) && std::find(app.fileRows.begin(), app.fileRows.end(), a) == app.fileRows.end() && app.sel != a,
               "deleted file disappears from tree, Files list and selection");
         Check(app.model->liveNodes + 1 == before, "live item count updates exactly once");
         app.bub.Frame(*app.model, app.rcMap, NONE, app.sel, 0);
         Check(std::none_of(app.bub.drawn.begin(), app.bub.drawn.end(), [&](auto& item) { return item.node == a; }),
               "deleted file is absent from the regenerated bubble map");
         Check(DeleteFileW(second.c_str()) && WriteOwned(second), "owned delete-and-recreate event is staged");
-        app.deferredDeletes.push_back(second); app.OnDiskRefresh();
+        app.diskChanges.changes.push_back(DiskChange{second}); app.OnDiskRefresh();
         Check(app.model->Live(b), "delayed removal notification does not erase a file that exists again");
         app.building = true;
         Check(DeleteFileW(third.c_str()) != FALSE, "owned deferred-delete fixture is removed");
-        Check(Until(app, [&] { return std::find(app.deferredDeletes.begin(), app.deferredDeletes.end(), third) != app.deferredDeletes.end(); }) && app.model->Live(c),
+        Check(Until(app, [&] { return std::any_of(app.diskChanges.changes.begin(), app.diskChanges.changes.end(), [&](auto& x) { return !x.exists && x.path == third; }); }) && app.model->Live(c),
               "filesystem removal is deferred while a builder reads the old model");
         app.building = false; app.OnDiskRefresh();
         Check(!app.model->Live(c), "deferred removal is applied after the model reader finishes");
@@ -84,13 +84,19 @@ int main() {
         app.model = BuildModel({bulk}); app.expanded.assign(app.model->n.size(), 0); app.sel = NONE;
         app.allFiles.clear(); app.fileRows.clear(); app.BuildRows();
         const uint32_t oldFile = app.FindByPath(disappeared[0]);
-        app.deferredDeletes = std::move(disappeared); app.OnDiskRefresh();
-        Check(app.jobs.size() == 1 && app.model->Live(oldFile) && app.deferredDeletes.empty(),
-              "bulk disappearance schedules one background scan instead of mutating hundreds of paths on the UI thread");
+        for (auto& p : disappeared) app.diskChanges.changes.push_back(DiskChange{p});
+        for (int i = 0; i < 200 && !app.diskChanges.changes.empty(); ++i) app.OnDiskRefresh();
+        Check(app.jobs.empty() && !app.model->Live(oldFile) && app.model->n[app.model->vols[0].node].files == 0,
+              "a bulk disappearance is applied in place, without a rescan that would bring stale entries back");
+        app.diskChanges.rescanRoots.push_back(root); app.OnDiskRefresh();
+        Check(app.jobs.size() == 1, "lost notifications start one background rescan");
         app.CancelWork();
         for (auto& job : app.jobs) while (!job->done.load()) Sleep(1);
         app.OnScanDone();
-        Check(app.jobs.empty() && app.model->Live(oldFile), "bulk refresh can be cancelled while retaining the previous index");
+        Check(app.jobs.empty(), "that rescan can be cancelled");
+        app.diskChanges.rescanRoots.push_back(root); app.OnDiskRefresh();
+        Check(app.jobs.empty() && app.diskChanges.rescanRoots.size() == 1, "automatic rescans never run back to back");
+        app.diskChanges.rescanRoots.clear();
         app.diskRefresh.Stop(); KillTimer(app.hwnd, 3); DestroyWindow(app.hwnd);
     }
     const bool cleaned = DeleteFileW(second.c_str()) && RemoveDirectoryW(side.c_str()) && RemoveDirectoryW(root.c_str());

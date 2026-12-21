@@ -130,6 +130,15 @@ bool ScanVolumeMft(wchar_t letter, VolScan& out, std::atomic<uint64_t>* progress
             if (phys != INVALID_HANDLE_VALUE && ReadAt(phys, (uint64_t)de->Extents[0].StartingOffset.QuadPart, r0, 4096, ev0, cancel) && memcmp(r0 + 3, "NTFS", 4) == 0) {
                 rh = phys; rbase = (uint64_t)de->Extents[0].StartingOffset.QuadPart;
                 out.viaDisk = true;
+                // The physical disk bypasses NTFS: records changed in the last seconds may still sit in its cache.
+                // Without this flush a first scan misses new files and lists deleted ones (a second scan "fixed" it).
+                HANDLE wv = CreateFileW(vpath, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, 0, nullptr);
+                if (wv != INVALID_HANDLE_VALUE) {
+                    const double tf = NowSec();
+                    out.flushed = FlushFileBuffers(wv) != FALSE;
+                    out.flushSec = NowSec() - tf;
+                    CloseHandle(wv);
+                }
             }
         }
     }

@@ -27,13 +27,14 @@ enum : uint16_t {
     NF_READONLY = 256,
     NF_SPARSE = 512,
     NF_PENDING = 1024,   // being deleted
+    NF_MOVED = 2048,     // size changed or just added: has to find its place in the Files list
 };
 
 static const uint32_t NONE = 0xFFFFFFFFu;
 
-#define WT_VERSION "0.4.0"
-#define WT_VERSION_W L"0.4.0"
-#define WT_VERSION_RC 0,4,0,0
+#define WT_VERSION "0.4.1"
+#define WT_VERSION_W L"0.4.1"
+#define WT_VERSION_RC 0,4,1,0
 
 #pragma pack(push, 4)
 struct Node {
@@ -64,7 +65,7 @@ struct VolScan {
     double seconds = 0;
     uint64_t total = 0, freeBytes = 0;
     uint64_t bytesRead = 0;
-    double ioSec = 0, parseSec = 0, readWall = 0; unsigned threads = 0; size_t links = 0; bool viaDisk = false; uint64_t skippedBytes = 0;
+    double ioSec = 0, parseSec = 0, readWall = 0; unsigned threads = 0; size_t links = 0; bool viaDisk = false, flushed = false; double flushSec = 0; uint64_t skippedBytes = 0;
     std::wstring error;
 };
 

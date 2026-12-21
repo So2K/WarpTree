@@ -1,6 +1,7 @@
 #pragma once
 #include "common.h"
 #include <memory>
+#include <unordered_map>
 
 struct ExtInfo {
     std::wstring name;   // lower-case, without dot; empty = no extension
@@ -28,6 +29,7 @@ struct Model {
     std::vector<VolInfo> vols;
     uint64_t liveNodes = 0;
     double buildSeconds = 0;
+    uint32_t built = 0;     // nodes from here on were added live, after the build (0: none tracked)
 
     std::wstring_view Name(uint32_t i) const { return {names.data() + n[i].nameOff, n[i].nameLen}; }
     std::wstring Path(uint32_t i) const;
@@ -39,6 +41,13 @@ struct Model {
     // Mark i deleted and subtract its totals from all ancestors and from ext stats.
     void Remove(uint32_t i, bool resort = true);
     void Reposition(uint32_t i);  // move i (and its ancestors) back into size order among siblings
+    // Live changes seen on disk after the scan.
+    uint32_t Add(uint32_t parent, std::wstring_view name, uint16_t flags, uint64_t size, uint64_t alloc, uint32_t mtime);
+    void Resize(uint32_t i, uint64_t size, uint64_t alloc, uint32_t mtime);
+private:
+    uint32_t ExtId(std::wstring_view name);
+    std::unordered_map<std::wstring, uint32_t> extIndex;
+    std::unordered_map<uint32_t, uint32_t> kidRoom;  // capacity of child lists that were moved to the end of kids
 };
 
 // Build the merged model; node 0 is the virtual "This PC" root.
