@@ -1,4 +1,4 @@
-#include "views.h"
+#include "zoommap.h"
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -233,6 +233,17 @@ void Enclose(const std::vector<C>& c, double& ex, double& ey, double& er) {
     for (auto& q : c) er = std::max(er, std::hypot(q.x - ex, q.y - ey) + q.r);
 }
 }  // namespace
+
+void PackCircles(std::vector<PackItem>& items) {
+    if (items.empty()) return;
+    std::vector<C> c;
+    for (auto& i : items) c.push_back({0, 0, i.r});
+    PackSiblings(c);
+    double ex, ey, er;
+    Enclose(c, ex, ey, er);
+    double sc = er > 0 ? 1 / er : 1;
+    for (size_t q = 0; q < c.size(); q++) { items[q].x = (float)((c[q].x - ex) * sc); items[q].y = (float)((c[q].y - ey) * sc); items[q].r = (float)(c[q].r * sc * 0.97); }
+}
 
 uint32_t DepthColor(int d) {
     static const uint32_t pal[] = {0x4A8FE0, 0x3FC1B0, 0x9B7BE8, 0xE0A048, 0x62C25A, 0xE0709A, 0x58B8E8, 0xC8C050};

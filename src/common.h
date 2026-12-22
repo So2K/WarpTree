@@ -32,9 +32,9 @@ enum : uint16_t {
 
 static const uint32_t NONE = 0xFFFFFFFFu;
 
-#define WT_VERSION "0.4.1"
-#define WT_VERSION_W L"0.4.1"
-#define WT_VERSION_RC 0,4,1,0
+#define WT_VERSION "0.5.0"
+#define WT_VERSION_W L"0.5.0"
+#define WT_VERSION_RC 0,5,0,0
 
 #pragma pack(push, 4)
 struct Node {

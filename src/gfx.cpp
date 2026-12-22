@@ -42,7 +42,7 @@ VC vsCirc(uint vid : SV_VertexID, uint iid : SV_InstanceID) {
     VC o;
     o.pos = float4(p.x / vp.x * 2 - 1, 1 - p.y / vp.y * 2, 0, 1);
     o.p = p; o.c = c.c;
-    float dim = (hiExt != 0xFFFFFFFF && c.ext != hiExt && (c.kind & 15) == 1) ? 1 : 0;
+    float dim = (hiExt != 0xFFFFFFFF && c.ext != hiExt && ((c.kind & 15) == 1 || (c.kind & 15) == 5 || (c.kind & 15) == 9)) ? 1 : 0;
     o.col = float4(unpack(c.col), c.fade + dim * 10);
     o.kind = c.kind;
     return o;
@@ -60,7 +60,61 @@ float4 psCirc(VC i) : SV_Target {
     bool dimmed = fade >= 9;
     if (dimmed) fade -= 10;
     float a;
-    if (k == 1) {
+    float q = saturate(d / max(r, 0.001));
+    if (k == 3) {           // soft light, added to what is behind it
+        float s = (1 - q) * (1 - q) * fade;
+        return float4(col * s, 0);
+    }
+    if (k == 8) {           // galaxy: two log-spiral arms (rim = turn), dust along them
+        float ang = atan2(d2.y, d2.x) - i.c.w;
+        float lr = log(q + 0.04);
+        float arm = 0.5 + 0.5 * cos(2 * ang - 5.0 * lr);
+        float dust = 0.5 + 0.5 * sin(ang * 7 + lr * 9) * sin(ang * 4 - lr * 17 + 1.7);
+        float s = (1 - q) * (1 - q) * (0.16 + 0.84 * arm * arm * (0.65 + 0.35 * dust)) * saturate(q * 5) * fade;
+        float3 c8 = lerp(col, float3(1.0, 0.86, 0.66), 0.45 * saturate(1 - q * 2.4));
+        c8 = lerp(c8, float3(0.45, 0.55, 1.0), 0.30 * q);
+        return float4(c8 * s, 0);
+    }
+    if (k == 4) {           // thin circle
+        float w = i.c.w;
+        float s = saturate(1 - abs(edge - w * 0.5 - 0.5) / (w * 0.5 + 0.5)) * fade;
+        return float4(col * s, s);
+    }
+    if (k == 9) {           // flat dot with a lighter rim
+        float w9 = clamp(r * 0.10, 0.8, 4);
+        float3 c9 = col * (0.86 + 0.22 * (1 - q)) + 0.10 * saturate(1 - abs(edge - w9) / w9);
+        if (dimmed) c9 = dot(col, float3(0.3, 0.5, 0.2)) * 0.22;
+        return float4(c9 * cover, cover);
+    }
+    if (k == 6) {           // star: hot core, corona around it
+        float core = 1 / 2.4;
+        float disc = saturate((core - q) * r + 0.5);
+        float cor = saturate(1 - (q - core) / (1 - core));
+        float3 hot = lerp(col, float3(1, 1, 1), 0.75 * saturate(1 - q / core * 0.9));
+        float3 c6 = lerp(col * cor * cor * cor * 0.75, hot, disc);
+        if (i.kind & 48) c6 += disc * 0.12;
+        return float4(c6, disc);
+    }
+    if (k == 7) {           // asteroid belt
+        if (q < i.c.w) discard;
+        float2 cell = float2((atan2(d2.y, d2.x) / 6.2831853 + 0.5) * 260, (q - i.c.w) / (1 - i.c.w) * 3);
+        float2 id = floor(cell);
+        float2 h = frac(sin(float2(dot(id, float2(127.1, 311.7)), dot(id, float2(269.5, 183.3)))) * 43758.5453);
+        float2 px = (frac(cell) - 0.25 - h * 0.5) * float2(6.2831853 * d / 260, r * (1 - i.c.w) / 3);
+        float s = saturate((0.4 + h.x * 0.9) * clamp(r / 160, 0.5, 5) - length(px) + 0.5) * fade * (0.4 + 0.6 * h.y);
+        return float4(col * s, s);
+    }
+    if (k == 5) {           // planet: day side towards its star
+        float2 n2 = d2 / max(r, 0.001);
+        float3 n = float3(n2, sqrt(saturate(1 - dot(n2, n2))));
+        float3 L = normalize(float3(cos(i.c.w), sin(i.c.w), 0.55));
+        float day = saturate(dot(n, L) * 1.1 + 0.05);
+        float spec = pow(saturate(dot(reflect(-L, n), float3(0, 0, 1))), 24) * 0.30 * (r > 4 ? 1 : 0);
+        float air = pow(1 - n.z, 3) * (0.15 + 0.6 * day);
+        col = col * (0.34 + 0.80 * day) + spec + air * lerp(col, float3(1, 1, 1), 0.5) * 0.6;
+        if (dimmed) col = dot(col, float3(0.3, 0.5, 0.2)) * 0.22;
+        a = cover;
+    } else if (k == 1) {
         float2 n2 = d2 / max(r, 0.001);
         float z = sqrt(saturate(1 - dot(n2, n2)));
         float3 n = float3(n2, z);
@@ -243,14 +297,59 @@ float4 psSeg(VS2 i) : SV_Target {
     float dist = length(q);
     float cover = saturate(r - dist + 0.5);
     if (cover <= 0) discard;
-    // bark: round shading across the branch, light from the upper left, faint grain along it
+    if (i.flags & 128) { float al = cover * ((i.flags >> 8) & 255) / 255.0; return float4(i.col * al, al); }
+    // a round branch, light from the upper left whatever way it grows
     float2 u = normalize(ba + 1e-6);
     float side = dot(q, float2(-u.y, u.x)) / max(r, 0.5);
-    float light = 0.55 + 0.45 * saturate(1 - abs(side + 0.35));
-    float grain = 0.94 + 0.06 * sin(dot(i.p, u) * 0.9 + side * 3.0);
-    float3 col = i.col * light * (r > 3 ? grain : 1);
-    if (i.flags & 16) col = lerp(col, float3(1, 1, 1), 0.55);
+    float2 across = float2(-u.y, u.x) * side;
+    float3 n = float3(across, sqrt(saturate(1 - side * side)));
+    float light = 0.34 + 0.80 * saturate(dot(n, normalize(float3(-0.50, -0.55, 0.70))));
+    // bark: streaks that run along the branch, so they never crawl or turn into rings
+    float bark = r > 5 ? 1 - 0.10 * saturate((r - 5) / 8) * (0.5 + 0.5 * sin(asin(clamp(side, -1, 1)) * 9 + 1.3)) : 1;
+    float3 col = i.col * light * bark;
+    if (i.flags & 16) col = float3(0.62, 0.78, 1.0) * (light * 0.95 + 0.12) * bark;
     else if (i.flags & 32) col = col * 1.35 + 0.05;
+    return float4(col * cover, cover);
+}
+)"
+R"(
+struct Tr { float2 a; float2 b; float2 c; float h; float size; uint col; uint flags; uint ext; };
+StructuredBuffer<Tr> trs : register(t7);
+struct VT { float4 pos : SV_Position; float e : E; float2 rel : REL; nointerpolation float2 n : N; nointerpolation float size : SZ; nointerpolation float4 col : COL; nointerpolation uint flags : FL; };
+VT vsTri(uint vid : SV_VertexID, uint iid : SV_InstanceID) {
+    Tr t = trs[iid];
+    float2 p = vid == 0 ? t.a : (vid == 1 ? t.b : t.c);
+    float2 d = t.c - t.b;
+    float2 n = normalize(float2(d.y, -d.x) + 1e-9);
+    if (dot(n, t.b - t.a) < 0) n = -n;
+    VT o;
+    o.pos = float4(p.x / vp.x * 2 - 1, 1 - p.y / vp.y * 2, 0, 1);
+    o.e = vid == 0 ? t.h : 0; o.rel = (p - t.a) / max(t.size, 1); o.n = n; o.size = t.size;
+    o.col = float4(unpack(t.col), (hiExt != 0xFFFFFFFF && t.ext != hiExt && !(t.flags & 64)) ? 1 : 0);
+    o.flags = t.flags;
+    return o;
+}
+float4 psTri(VT i) : SV_Target {
+    float3 col = i.col.rgb;
+    float gap = i.size > 5 ? 0.8 : 0.25;
+    float cover = saturate(i.e - gap + 0.5);
+    if (i.flags & 64) {   // folder: dark pane with a lit frame
+        float w = clamp(i.size * 0.02, 1.2, 3.5);
+        float rim = saturate(w + gap - i.e + 0.5);
+        float glow = saturate(1 - i.e / max(i.size * 0.22, 1));
+        col = col * (0.10 + 0.20 * glow * glow) + col * rim * (0.70 + 0.35 * dot(i.n, float2(-0.6, -0.8)));
+    } else {              // cut glass: bevelled facets around a flat table
+        float b = clamp(i.size * 0.30, 0.8, 46);
+        float3 L = normalize(float3(-0.45, -0.60, 0.66));
+        float table = saturate(i.e - b + 0.5);
+        float facet = 0.42 + 0.85 * saturate(dot(normalize(float3(i.n * 0.8, 0.62)), L));
+        float flat_ = 0.80 - 0.13 * dot(i.rel, float2(0.6, 0.8));
+        float line_ = saturate(1 - abs(i.e - b) / 1.1) * saturate((i.size - 8) / 14);
+        col = col * lerp(facet, flat_, table) + line_ * 0.16;
+        if (i.col.a > 0.5) col = dot(col, float3(0.3, 0.5, 0.2)) * 0.25;
+    }
+    if (i.flags & 16) col = lerp(col, float3(1, 1, 1), saturate(4.0 - i.e) * 0.95);
+    else if (i.flags & 32) col = lerp(col * 1.15 + 0.03, float3(1, 1, 0.85), saturate(2.8 - i.e) * 0.8);
     return float4(col * cover, cover);
 }
 )";
@@ -296,6 +395,10 @@ bool Gfx::Init(HWND h) {
     dev->CreateComputeShader(b10->GetBufferPointer(), b10->GetBufferSize(), nullptr, &csCull);
     ComPtr<ID3DBlob> b11, b12;
     if (!compile("vsSeg", "vs_5_0", b11) || !compile("psSeg", "ps_5_0", b12)) return false;
+    ComPtr<ID3DBlob> b13, b14;
+    if (!compile("vsTri", "vs_5_0", b13) || !compile("psTri", "ps_5_0", b14)) return false;
+    dev->CreateVertexShader(b13->GetBufferPointer(), b13->GetBufferSize(), nullptr, &vsTri);
+    dev->CreatePixelShader(b14->GetBufferPointer(), b14->GetBufferSize(), nullptr, &psTri);
     dev->CreateVertexShader(b11->GetBufferPointer(), b11->GetBufferSize(), nullptr, &vsSeg);
     dev->CreatePixelShader(b12->GetBufferPointer(), b12->GetBufferSize(), nullptr, &psSeg);
     {
@@ -459,6 +562,19 @@ void Gfx::DrawSegs(const SegInst* sgv, size_t n, D2D1_RECT_F clip) {
     ctx->PSSetShader(psSeg.Get(), nullptr, 0);
     ctx->VSSetShaderResources(6, 1, segSrv.GetAddressOf());
     ctx->DrawInstanced(4, (UINT)n, 0, 0);
+}
+
+void Gfx::DrawTris(const TriInst* t, size_t n, D2D1_RECT_F clip, uint32_t hiExt) {
+    if (!n) return;
+    Upload(triBuf, triSrv, triCap, t, n * sizeof(TriInst), sizeof(TriInst));
+    if (!triSrv) return;
+    SetCommon(clip, hiExt, 0.8f);
+    ctx->OMSetBlendState(blendPre.Get(), nullptr, 0xFFFFFFFF);
+    ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    ctx->VSSetShader(vsTri.Get(), nullptr, 0);
+    ctx->PSSetShader(psTri.Get(), nullptr, 0);
+    ctx->VSSetShaderResources(7, 1, triSrv.GetAddressOf());
+    ctx->DrawInstanced(3, (UINT)n, 0, 0);
 }
 
 void Gfx::DrawArcs(const ArcInst* a, size_t n, D2D1_RECT_F clip) {
@@ -650,8 +766,8 @@ void Gfx::DrawCity(D2D1_RECT_F vp, const float* viewProj, const float* eye, floa
 }
 
 void Gfx::BeginUI() {
-    ID3D11ShaderResourceView* nul[7] = {};
-    ctx->VSSetShaderResources(0, 7, nul);
+    ID3D11ShaderResourceView* nul[8] = {};
+    ctx->VSSetShaderResources(0, 8, nul);
     d2dc->BeginDraw();
     d2dc->SetTransform(D2D1::Matrix3x2F::Identity());
     d2dc->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_CLEARTYPE);

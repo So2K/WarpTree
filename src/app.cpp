@@ -1,7 +1,7 @@
 // WarpTree: disk space analyser. Win32 + D3D11 (maps) + Direct2D/DirectWrite (UI).
 #include "views.h"
 #include "city.h"
-#include "ltree.h"
+#include "zoommap.h"
 #include "disk_refresh.h"
 #include <windowsx.h>
 #include <shellapi.h>
@@ -87,7 +87,7 @@ struct TextCache {
 struct Row { uint32_t node; uint16_t depth; };
 struct Btn { D2D1_RECT_F r; int id; };
 
-enum { B_SCAN_ALL = 1, B_FOLDER, B_RESCAN, B_ELEVATE, B_VIEW0, B_VIEW1, B_VIEW2, B_TAB_TREE, B_TAB_FILES, B_UP, B_FIT, B_VIEW3 = 60, B_VIEW4 = 61, B_VIEW5 = 62, B_VIEW6 = 63, B_LANG = 64, B_UPDATE = 65, B_STOP = 66, B_DRIVE = 100 };
+enum { B_SCAN_ALL = 1, B_FOLDER, B_RESCAN, B_ELEVATE, B_VIEW0, B_VIEW1, B_VIEW2, B_TAB_TREE, B_TAB_FILES, B_UP, B_FIT, B_VIEW3 = 60, B_VIEW4 = 61, B_VIEW5 = 62, B_VIEW6 = 63, B_LANG = 64, B_UPDATE = 65, B_STOP = 66, B_VIEW7 = 67, B_VIEW8 = 68, B_VIEW9 = 69, B_LEGEND = 70, B_PACE0 = 80, B_PACE1 = 81, B_PACE2 = 82, B_FUN = 83, B_DRIVE = 100 };
 
 struct Job {
     std::wstring target;
@@ -190,6 +190,22 @@ public:
     SliceView sv;   // sunburst (view 3) and flame (view 4)
     City city;      // 3D (view 5)
     LTree lt;       // L-tree (view 6)
+    Galaxy gal;     // galaxy (view 7)
+    Glass glass;    // stained glass (view 8)
+    Graph graph;    // graph (view 9)
+    ZoomMap* Zm() { return view == 6 ? (ZoomMap*)&lt : view == 7 ? (ZoomMap*)&gal : view == 8 ? (ZoomMap*)&glass : view == 9 ? (ZoomMap*)&graph : nullptr; }
+    void DrawFaces();
+    void DrawFace(int kind, float x, float y, float r, float a);
+    ComPtr<ID2D1Bitmap> faceSheet[4]; ID2D1DeviceContext* faceDc = nullptr;  // all the emoji, drawn once
+    D2D1_RECT_F LegendRect() const;
+    void DrawLegend();
+    void DrawMapButtons();
+    void DrawHoverCard();
+    std::vector<std::pair<int, uint64_t>> legend; uint64_t legendVer = ~0ull; bool legendFun = false;
+    float shotMx = -1, shotMy = -1;   // --mouse: where the cursor is on a test shot
+    void ForgetMaps() { bub.packs.clear(); lt.ForgetAll(); gal.ForgetAll(); glass.ForgetAll(); graph.ForgetAll(); }
+    void ForgetMaps(uint32_t node) { bub.packs.erase(node); lt.Forget(node); gal.Forget(node); glass.Forget(node); graph.Forget(node); }
+    void DrawZoomLabels(ZoomMap& z);
     bool deleteStarted = false, bombShot = false, bombDone = false;
     double lastDragMove = 0; bool rightDown = false, midDown = false, spaceDown = false;
     void PanView(float dx, float dy);
@@ -205,7 +221,7 @@ public:
         uint32_t d = model->IsDir(node) ? node : model->n[node].parent;
         if (view == 1) bub.FlyTo(*model, node, rcMap);
         else if (view == 5) city.FlyTo(*model, node);
-        else if (view == 6) { if (!lt.FlyTo(node, rcMap)) lt.FlyTo(d, rcMap); }
+        else if (auto* z = Zm()) { z->KeepFit(rcMap); z->FlyTo(*model, node, rcMap); }
         else if (view >= 3) sv.ZoomTo(*model, d);
     }
     void DrawTreemapLabels();
@@ -417,7 +433,9 @@ void App::LoadSettings() {
         g_pcName = T(L"Этот компьютер", L"This PC");
     }
     view = GetPrivateProfileIntW(L"ui", L"view", 0, ini.c_str());
-    view = std::clamp(view, 0, 6);
+    view = std::clamp(view, 0, 9);
+    gal.pace = std::clamp((int)GetPrivateProfileIntW(L"ui", L"pace", 1, ini.c_str()), 0, 2);
+    graph.SetFun(GetPrivateProfileIntW(L"ui", L"emoji", 0, ini.c_str()) == 1);
     wchar_t b[64];
     GetPrivateProfileStringW(L"ui", L"splitX", L"0.64", b, 64, ini.c_str()); splitX = std::clamp((float)_wtof(b), 0.2f, 0.9f);
     GetPrivateProfileStringW(L"ui", L"splitY", L"0.60", b, 64, ini.c_str()); splitY = std::clamp((float)_wtof(b), 0.15f, 0.9f);
@@ -429,6 +447,8 @@ void App::SaveSettings() {
     std::wstring ini = IniPath();
     wchar_t b[64];
     _snwprintf_s(b, _TRUNCATE, L"%d", view); WritePrivateProfileStringW(L"ui", L"view", b, ini.c_str());
+    _snwprintf_s(b, _TRUNCATE, L"%d", gal.pace); WritePrivateProfileStringW(L"ui", L"pace", b, ini.c_str());
+    WritePrivateProfileStringW(L"ui", L"emoji", graph.Fun() ? L"1" : L"0", ini.c_str());
     WritePrivateProfileStringW(L"ui", L"lang", g_en ? L"1" : L"0", ini.c_str());
     _snwprintf_s(b, _TRUNCATE, L"%.3f", splitX); WritePrivateProfileStringW(L"ui", L"splitX", b, ini.c_str());
     _snwprintf_s(b, _TRUNCATE, L"%.3f", splitY); WritePrivateProfileStringW(L"ui", L"splitY", b, ini.c_str());
@@ -534,7 +554,7 @@ bool App::ApplyChange(const DiskChange& c) {
     for (auto& v : model->vols) if (_wcsicmp(v.root.c_str(), c.path.c_str()) == 0) {  // the scanned folder itself
         if (c.exists && !model->Live(v.node)) QueueRescan(v.root);  // it came back
         if (c.exists || !model->Live(v.node) || !Gone(LongPath(c.path))) return false;
-        model->Remove(v.node); bub.packs.clear();
+        model->Remove(v.node); ForgetMaps();
         return true;
     }
     std::wstring dir = c.path.substr(0, cut), name = c.path.substr(cut + 1);
@@ -589,9 +609,9 @@ bool App::ApplyChange(const DiskChange& c) {
     if (changed) {
         MarkMoved(i != NONE ? i : parent);
         // repack only the bubbles this really moves, so a growing log file does not shake the whole map
-        bub.packs.erase(parent);
+        ForgetMaps(parent);
         const uint64_t d = (uint64_t)(delta < 0 ? -delta : delta);
-        for (uint32_t p = model->n[parent].parent; p != NONE && d * 200 > model->n[p].alloc; p = model->n[p].parent) { bub.packs.erase(p); if (p == 0) break; }
+        for (uint32_t p = model->n[parent].parent; p != NONE && d * 200 > model->n[p].alloc; p = model->n[p].parent) { ForgetMaps(p); if (p == 0) break; }
     }
     return changed;
 }
@@ -863,12 +883,12 @@ void App::OnModel(Model* nm) {
     uint32_t br = BubbleRoot();
     if (bub.root != br) bub.Reset(br); else bub.packs.clear();
     sv.Reset(br);  // focus ids belong to the old model
-    if (lt.root != br) lt.Reset(br);
+    for (ZoomMap* z : {(ZoomMap*)&lt, (ZoomMap*)&gal, (ZoomMap*)&glass, (ZoomMap*)&graph}) { if (z->root != br) z->Reset(br); else { z->ForgetAll(); z->focus = br; } }
     sv.arcs.clear(); sv.rects.clear(); sv.hits.clear(); sv.labels.clear();
     tm.builtVersion = ~0ull;
     tm.rects.clear(); tm.inst.clear(); tm.root = NONE;          // old indices must never be hit-tested
     bub.drawn.clear(); bub.labels.clear(); bub.inst.clear();
-    lt.hits.clear(); lt.placed.clear(); lt.labels.clear(); lt.segs.clear(); lt.fruits.clear();
+    lt.ClearFrame(); gal.ClearFrame(); glass.ClearFrame(); graph.ClearFrame(); legendVer = ~0ull;
     city.bombs.clear(); city.debris.clear(); city.sinking.clear(); city.boxes.clear(); city.statics.clear();
     city.builtVersion = ~0ull; city.staticDirty = true; cityLabelOrder.clear();
     hiExt = NONE; typeSel = -1;
@@ -880,7 +900,7 @@ void App::OnModel(Model* nm) {
     if (!delTestRoot.empty() && jobs.empty() && !pendingBuild) { RunDelTest(); return; }
     if (!flyPath.empty() && jobs.empty()) {
         uint32_t f = FindByPath(flyPath);
-        if (f != NONE) { Layout(); if (!bub.fitted) bub.FitAll(rcMap, true); if (view == 6) { Render(); } Reveal(f, true); if (view == 6) { lt.camS = lt.tS; lt.camX = lt.tX; lt.camY = lt.tY; } if (view >= 3) { sv.v0 = sv.t0; sv.v1 = sv.t1; sv.vd = sv.td; } }
+        if (f != NONE) { Layout(); if (!bub.fitted) bub.FitAll(rcMap, true); Reveal(f, true); if (auto* z = Zm()) z->Settle(); if (view >= 3) { sv.v0 = sv.t0; sv.v1 = sv.t1; sv.vd = sv.td; } }
         flyPath.clear();
     }
     building = false;
@@ -1747,7 +1767,7 @@ void App::PanView(float dx, float dy) {
     case 1: bub.Pan(dx, dy); break;
     case 4: sv.PanPx(dx, rcMap); break;
     case 5: city.PanPx(dx, dy); break;
-    case 6: lt.Pan(dx, dy); break;
+    case 6: case 7: case 8: case 9: Zm()->Pan(dx, dy); break;
     default: break;
     }
     Invalidate();
@@ -1899,7 +1919,7 @@ void App::OnDeleteDone(DelResult* raw) {
     }
     status = b;
     BumpMap(true);
-    bub.packs.clear();
+    ForgetMaps();
     MoveSelection();
     RefreshRows();
     PruneFiles();
@@ -2067,6 +2087,24 @@ void App::ViewIcon(int v, float x, float y, uint32_t col) {
         dc->FillEllipse(D2D1::Ellipse(D2D1::Point2F(x + 5 * u, y - 6 * u), 1.8f * u, 1.8f * u), b);
         dc->FillEllipse(D2D1::Ellipse(D2D1::Point2F(x - 5 * u, y - 6 * u), 1.8f * u, 1.8f * u), b);
         break;
+    case 7:  // galaxy
+        dc->FillEllipse(D2D1::Ellipse(D2D1::Point2F(x, y), 2.4f * u, 2.4f * u), b);
+        dc->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(x, y), 6.5f * u, 6.5f * u), b, 1.1f * u);
+        dc->FillEllipse(D2D1::Ellipse(D2D1::Point2F(x + 4.6f * u, y - 4.6f * u), 2.1f * u, 2.1f * u), b);
+        break;
+    case 8: {  // glass
+        const D2D1_POINT_2F o = D2D1::Point2F(x - 1 * u, y + 1 * u);
+        dc->DrawRectangle(RC(x - 7 * u, y - 7 * u, x + 7 * u, y + 7 * u), b, 1.3f * u);
+        for (auto p : {D2D1::Point2F(x - 3 * u, y - 7 * u), D2D1::Point2F(x + 7 * u, y - 2 * u), D2D1::Point2F(x - 7 * u, y + 4 * u), D2D1::Point2F(x + 3 * u, y + 7 * u)}) dc->DrawLine(o, p, b, 1.3f * u);
+        break;
+    }
+    case 9: {  // graph
+        const D2D1_POINT_2F o = D2D1::Point2F(x - 1 * u, y);
+        const struct { float x, y, r; } q[] = {{-6, -5, 1.9f}, {5.5f, -5.5f, 2.2f}, {6, 4, 1.7f}, {-4, 6, 2.1f}};
+        for (auto& d : q) { dc->DrawLine(o, D2D1::Point2F(x + d.x * u, y + d.y * u), b, 1.1f * u); dc->FillEllipse(D2D1::Ellipse(D2D1::Point2F(x + d.x * u, y + d.y * u), d.r * u, d.r * u), b); }
+        dc->FillEllipse(D2D1::Ellipse(o, 3 * u, 3 * u), b);
+        break;
+    }
     }
 }
 
@@ -2113,7 +2151,7 @@ void App::DrawToolbar() {
     };
     // space budget for one row
     float total = rcTool.right - rcTool.left;
-    float segNeed = 7 * 40 * S + 12 * S;                                    // the view switcher at its smallest (icons only)
+    float segNeed = 9 * 34 * S + 12 * S;                                    // the view switcher at its smallest (icons only)
     float rightFixed = segNeed + 50 * S + (elevated ? 0 : 96 * S) + (updVersion.empty() ? 0 : 130 * S) + 24 * S;
     float leftButtons = (88 + 78 + 86 + 18) * S;
     float chipRoom = total - x - rightFixed - leftButtons;
@@ -2155,14 +2193,14 @@ void App::DrawToolbar() {
     pill(busy ? T(L"Прервать", L"Stop") : T(L"Обновить", L"Refresh"), busy ? B_STOP : B_RESCAN, 86 * S, 0, busy ? C_WARN : C_TEXT, true);
     float leftEnd = x;
     // right side: segmented view switcher, then language / boost / update before it
-    const wchar_t* names[7] = {T(L"Классика", L"Classic"), T(L"Пузыри", L"Bubbles"), T(L"Плитки", L"Tiles"), T(L"Солнце", L"Sunburst"),
-                               T(L"Пламя", L"Flame"), T(L"Город 3D", L"3D City"), T(L"L-дерево", L"L-Tree")};
-    int ids[7] = {B_VIEW0, B_VIEW1, B_VIEW2, B_VIEW3, B_VIEW4, B_VIEW5, B_VIEW6};
+    const wchar_t* names[10] = {T(L"Классика", L"Classic"), T(L"Пузыри", L"Bubbles"), T(L"Плитки", L"Tiles"), T(L"Солнце", L"Sunburst"),
+                               T(L"Пламя", L"Flame"), T(L"Город 3D", L"3D City"), T(L"L-дерево", L"L-Tree"), T(L"Галактика", L"Galaxy"), T(L"Витраж", L"Glass"), T(L"Граф", L"Graph")};
+    int ids[10] = {B_VIEW0, B_VIEW1, B_VIEW2, B_VIEW3, B_VIEW4, B_VIEW5, B_VIEW6, B_VIEW7, B_VIEW8, B_VIEW9};
     float extra = 50 * S + (elevated ? 0 : 96 * S) + (updVersion.empty() ? 0 : 130 * S) + 18 * S;
     float segRoom = rcTool.right - 14 * S - leftEnd - extra;
-    float segW = std::clamp(segRoom / 7, 40 * S, 104 * S);
+    float segW = std::clamp(segRoom / 10, 34 * S, 104 * S);
     bool labels = segW >= 78 * S;
-    float segTotal = segW * 7 + 8 * S;
+    float segTotal = segW * 10 + 8 * S;
     float sx0 = rcTool.right - 14 * S - segTotal;
     x = std::max(leftEnd + 6 * S, sx0 - extra + 12 * S);
     if (!updVersion.empty())
@@ -2174,7 +2212,7 @@ void App::DrawToolbar() {
     dc->FillRoundedRectangle(sr, g.Brush(C_CHIP));
     dc->DrawRoundedRectangle(sr, g.Brush(C_LINE), 1.f);
     float sxp = seg.left + 4 * S;
-    for (int i = 0; i < 7; i++) {
+    for (int i = 0; i < 10; i++) {
         D2D1_RECT_F r = RC(sxp, seg.top + 4 * S, sxp + segW, seg.bottom - 4 * S);
         bool act = view == i, hot = In(r, mx, my);
         D2D1_ROUNDED_RECT rr{r, 7 * S, 7 * S};
@@ -2499,35 +2537,7 @@ void App::DrawMap() {
         return;
     }
     if (view == 5) { DrawCityLabels(); return; }
-    if (view == 6) {
-        const Model& m = *model;
-        std::vector<D2D1_RECT_F> placed;
-        int cnt = 0;
-        for (auto& L : lt.labels) {
-            if (cnt >= 160) break;
-            std::wstring nm(m.Name(L.node));
-            std::wstring full = L.fruit ? nm : nm + L"  " + FormatSize(m.n[L.node].alloc);
-            float w = std::min(300 * S, std::max((float)full.size(), 6.f) * 6.6f * S + 12 * S);
-            D2D1_RECT_F box = L.fruit ? RC(L.x - w / 2, L.y - 9 * S, L.x + w / 2, L.y + 9 * S) : RC(L.x + 6 * S, L.y - 9 * S, L.x + 6 * S + w, L.y + 9 * S);
-            bool clash = false;
-            for (auto& p : placed) if (box.left < p.right && box.right > p.left && box.top < p.bottom && box.bottom > p.top) { clash = true; break; }
-            if (clash) continue;
-            placed.push_back(box); cnt++;
-            if (!L.fruit) {
-                D2D1_ROUNDED_RECT rr{box, 4 * S, 4 * S};
-                g.dc()->FillRoundedRectangle(rr, g.Brush(0x0A0C10, 0.55f));
-                Text(full, RC(box.left + 4 * S, box.top, box.right - 3 * S, box.bottom), fSmall.Get(), 0xE8F0D8);
-            } else {
-                D2D1_RECT_F sh = box; sh.left += 1; sh.top += 1; sh.right += 1; sh.bottom += 1;
-                Text(nm, sh, fLab[0].Get(), 0x000000, 0.8f);
-                Text(nm, box, fLab[0].Get(), 0xFFFFFF);
-            }
-        }
-        DrawCrumb(sel != NONE ? sel : lt.root);
-        Text(T(L"ветки: папки (толщина по размеру) · плоды: файлы, цвет по типу · колесо: зум · тащить: двигать · двойной клик: подлететь · Esc: всё", L"branches: folders (thickness = size) · fruit: files, colour = type · wheel: zoom · drag: move · double-click: fly to · Esc: all"),
-             RC(rcMap.left + 10 * S, rcMap.bottom - 24 * S, rcMap.right - 10 * S, rcMap.bottom - 4 * S), fSmall.Get(), C_DIM, 0.85f);
-        return;
-    }
+    if (auto* z = Zm()) { DrawZoomLabels(*z); return; }
     if (view >= 3) { DrawSliceLabels(); return; }
     DrawTreemapLabels();
     // treemap overlays: selection and hover outlines
@@ -2543,6 +2553,204 @@ void App::DrawMap() {
     if (hover != NONE && hover != sel) outline(hover, 0xFFF4C0, 1.f * S);
     if (sel != NONE) outline(sel, 0xFFFFFF, 2.f * S);
     dc->PopAxisAlignedClip();
+}
+
+void App::DrawZoomLabels(ZoomMap& z) {
+    const Model& m = *model;
+    auto* dc = g.dc();
+    dc->PushAxisAlignedClip(rcMap, D2D1_ANTIALIAS_MODE_ALIASED);
+    std::vector<D2D1_RECT_F> placed;
+    placed.push_back(RC(rcMap.left, rcMap.top, rcMap.right, rcMap.top + 34 * S));         // the path bar
+    placed.push_back(RC(rcMap.left, rcMap.bottom - 26 * S, rcMap.right, rcMap.bottom));   // the hint line
+    if (view == 7 || view == 9) { placed.push_back(LegendRect()); placed.push_back(RC(rcMap.right - 260 * S, rcMap.top, rcMap.right, rcMap.top + 68 * S)); }
+    if (view == 9 && graph.Fun()) DrawFaces();
+    int cnt = 0;
+    for (auto& L : z.labels) {
+        if (cnt >= 160) break;
+        if (!m.Live(L.node) && L.node != 0) continue;
+        const bool under = L.room > 0;  // hangs below its dot
+        std::wstring nm(m.Name(L.node)), sz = FormatSize(m.n[L.node].alloc);
+        if (L.more) nm = L"+" + FormatCount(L.more);
+        const int fi = under ? (L.big > 30 * S ? 2 : L.big > 14 * S ? 1 : 0) : L.tag ? 0 : L.r > 260 ? 3 : L.r > 120 ? 2 : L.r > 55 ? 1 : 0;
+        const float fh = (11 + fi * 3.5f) * S;
+        // bucketed: text layouts stay cached while zooming
+        float room = under ? std::floor(L.room / (20 * S)) * 20 * S : L.tag ? 240 * S : std::max(36 * S, std::floor(std::min(L.r * 1.7f, 420 * S) / (20 * S)) * 20 * S);
+        const bool two = under ? !L.more && (L.big > 12 * S || L.node == hover) : L.tag || L.r > 40 * S;
+        auto wide = [&](const std::wstring& s, IDWriteTextFormat* f) {
+            DWRITE_TEXT_METRICS tm{};
+            if (auto* l = tc.Get(g.dw(), f, s.data(), (UINT32)s.size(), room, fh * 1.6f)) l->GetMetrics(&tm);
+            return std::min(room, tm.widthIncludingTrailingWhitespace);
+        };
+        float w = std::max(wide(nm, fLab[fi].Get()), two ? wide(sz, fLabR[fi].Get()) : 0.f), h = fh * (two ? 2.5f : 1.4f);
+        const float ly = under ? L.y + h / 2 : L.y;
+        D2D1_RECT_F box = RC(L.x - w / 2 - 5 * S, ly - h / 2, L.x + w / 2 + 5 * S, ly + h / 2);
+        if (box.bottom < rcMap.top || box.top > rcMap.bottom || box.right < rcMap.left || box.left > rcMap.right) continue;
+        bool clash = false;
+        for (auto& p : placed) if (box.left < p.right && box.right > p.left && box.top < p.bottom && box.bottom > p.top) { clash = true; break; }
+        if (clash) continue;
+        placed.push_back(box); cnt++;
+        if (L.tag) dc->FillRoundedRectangle(D2D1_ROUNDED_RECT{box, 5 * S, 5 * S}, g.Brush(0x0A0C10, 0.66f));
+        for (int k = 0; k < 2; k++) {
+            const float o = k == 0 ? 1.f : 0.f, al = (k == 0 ? 0.8f : 1.f) * L.a;
+            const float top = box.top + 1 * S;
+            Text(nm, RC(L.x - room / 2 + o, top + o, L.x + room / 2 + o, top + fh * 1.25f + o), fLab[fi].Get(), k == 0 ? 0x000000 : 0xFFFFFF, al);
+            if (two) Text(sz, RC(L.x - room / 2 + o, top + fh * 1.12f + o, L.x + room / 2 + o, top + fh * 2.4f + o), fLabR[fi].Get(), k == 0 ? 0x000000 : 0xD8DEE6, al);
+        }
+    }
+    DrawCrumb(sel != NONE ? sel : z.root);
+    const wchar_t* hint = view == 6 ? T(L"ветки: папки, толщина по размеру · листья: файлы, цвет по типу · колесо: зум · тащить: двигать · двойной клик: внутрь / открыть файл · Esc: всё",
+                                        L"branches: folders, thickness = size · leaves: files, colour = type · wheel: zoom · drag: move · double-click: dive in / open file · Esc: all")
+                        : view == 7 ? T(L"звёзды: папки · планеты: файлы, цвет по типу, размер по весу · наведи: замрёт · колесо: зум · двойной клик: внутрь / открыть файл · Esc: всё",
+                                        L"stars: folders · planets: files, colour = type, size = size on disk · hover: stop · wheel: zoom · double-click: dive in / open file · Esc: all")
+                        : view == 9 ? T(L"тащи любой узел · двойной клик: раскрыть или закрыть папку, открыть файл · колесо: зум · наведи: путь до корня · E: эмодзи · Esc: всё",
+                                        L"drag any dot · double-click: open or close a folder, open a file · wheel: zoom · hover: the way to the root · E: emoji · Esc: all")
+                                    : T(L"площадь: размер · рамки: папки · стёкла: файлы, цвет по типу · колесо: зум · двойной клик: внутрь / открыть файл · Esc: всё",
+                                        L"area = size · frames: folders · panes: files, colour = type · wheel: zoom · double-click: dive in / open file · Esc: all");
+    dc->FillRectangle(RC(rcMap.left, rcMap.bottom - 26 * S, rcMap.right, rcMap.bottom), g.Brush(0x0F1318, 0.72f));  // bright glass runs under it
+    Text(hint, RC(rcMap.left + 10 * S, rcMap.bottom - 24 * S, rcMap.right - 10 * S, rcMap.bottom - 4 * S), fSmall.Get(), C_DIM, 0.85f);
+    if (view == 7 || view == 9) { DrawLegend(); DrawMapButtons(); }
+    DrawHoverCard();
+    dc->PopAxisAlignedClip();
+}
+
+// ---- emoji: every kind is drawn once with the colour font, then stamped as a picture
+void App::DrawFace(int kind, float x, float y, float r, float a) {
+    auto* dc = g.dc();
+    const int cols = 6, rows = (FaceCount() + cols - 1) / cols;
+    if (faceDc != dc) {
+        faceDc = dc;
+        for (auto& b : faceSheet) b.Reset();
+        for (int q = 0; q < 4; q++) {
+            const int px = 16 << q;
+            ComPtr<ID2D1BitmapRenderTarget> rt;
+            if (FAILED(dc->CreateCompatibleRenderTarget(D2D1::SizeF((float)(cols * px), (float)(rows * px)), D2D1::SizeU(cols * px, rows * px), &rt))) return;
+            ComPtr<IDWriteTextFormat> f;
+            g.dw()->CreateTextFormat(L"Segoe UI Emoji", nullptr, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, px * 0.70f, L"", &f);
+            ComPtr<ID2D1SolidColorBrush> white;
+            rt->CreateSolidColorBrush(D2D1::ColorF(0xFFFFFF), &white);
+            if (!f || !white) return;
+            f->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER); f->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+            f->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+            rt->BeginDraw(); rt->Clear(D2D1::ColorF(0, 0.f));
+            for (int i = 0; i < FaceCount(); i++) {
+                const float cx = (float)(i % cols * px), cy = (float)(i / cols * px);
+                rt->DrawText(FaceGlyph(i), (UINT32)wcslen(FaceGlyph(i)), f.Get(), D2D1::RectF(cx, cy, cx + px, cy + px), white.Get(), D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
+            }
+            if (SUCCEEDED(rt->EndDraw())) rt->GetBitmap(&faceSheet[q]);
+        }
+    }
+    const float R = r * 1.14f;  // the glyph fills most of its cell
+    int q = 0;
+    while (q < 3 && (16 << q) < R * 1.7f) q++;  // the sheet nearest in size: no shimmer, no blur
+    ID2D1Bitmap* b = faceSheet[q].Get();
+    if (!b) return;
+    const float px = (float)(16 << q), u = kind % cols * px, v = kind / cols * px;
+    dc->DrawBitmap(b, RC(x - R, y - R, x + R, y + R), a, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, D2D1::RectF(u + 0.5f, v + 0.5f, u + px - 0.5f, v + px - 0.5f));
+}
+
+void App::DrawFaces() {
+    for (auto& f : graph.faces) DrawFace(f.kind, f.x, f.y, f.r, hiExt != NONE && f.ext != hiExt ? f.a * 0.15f : f.a);
+}
+
+// ---- what the colours (or the food) mean, biggest first; a click on a type lights it up
+D2D1_RECT_F App::LegendRect() const {
+    if (rcMap.right - rcMap.left < 460 * S || rcMap.bottom - rcMap.top < 360 * S) return RC(0, 0, 0, 0);
+    const bool fun = view == 9 && graph.Fun();
+    const float h = (fun ? 9 * 20 : 7 * 19) * S + 14 * S;
+    return RC(rcMap.left + 10 * S, rcMap.bottom - 34 * S - h, rcMap.left + (fun ? 262 : 172) * S, rcMap.bottom - 34 * S);
+}
+
+void App::DrawLegend() {
+    const D2D1_RECT_F r = LegendRect();
+    if (r.right <= r.left) return;
+    const Model& m = *model;
+    const bool fun = view == 9 && graph.Fun();
+    if (legendVer != modelVer || legendFun != fun) {
+        legendVer = modelVer; legendFun = fun; legend.clear();
+        if (fun) for (int i = 0; i < FaceCount(); i++) legend.push_back({i, 0});
+        for (size_t e = 0; e < m.exts.size(); e++) {
+            if (fun) legend[FaceOf(m.exts[e].name)].second += m.exts[e].alloc;
+            else if (m.exts[e].alloc) legend.push_back({(int)e, m.exts[e].alloc});
+        }
+        std::stable_sort(legend.begin(), legend.end(), [](auto& a, auto& b) { return a.second > b.second; });
+        legend.resize(std::min<size_t>(legend.size(), fun ? 8 : 6));
+    }
+    auto* dc = g.dc();
+    dc->FillRoundedRectangle(D2D1_ROUNDED_RECT{r, 8 * S, 8 * S}, g.Brush(0x0D1015, view == 9 ? 0.62f : 0.80f));
+    double tot = 0;
+    for (auto& v : m.vols) tot += (double)m.n[v.node].alloc;
+    const float rh = (fun ? 20 : 19) * S;
+    float y = r.top + 7 * S;
+    Text(fun ? T(L"кто есть кто", L"who is who") : T(L"цвет: тип файла", L"colour: file type"), RC(r.left + 10 * S, y, r.right - 8 * S, y + rh), fSmall.Get(), C_DIM);
+    y += rh;
+    for (size_t i = 0; i < legend.size(); i++, y += rh) {
+        const auto [id, bytes] = legend[i];
+        if (!bytes) break;
+        const D2D1_RECT_F row = RC(r.left + 4 * S, y, r.right - 4 * S, y + rh);
+        if (fun) {
+            DrawFace(id, r.left + 19 * S, y + rh / 2, 8.5f * S, 1);
+            Text(FaceName(id, g_en), RC(r.left + 34 * S, y, r.right - 74 * S, y + rh), fSmall.Get(), C_TEXT);
+            Text(FormatSize(bytes), RC(r.right - 78 * S, y, r.right - 9 * S, y + rh), fR.Get(), C_DIM);
+            continue;
+        }
+        if (id == typeSel || In(row, mx, my)) dc->FillRoundedRectangle(D2D1_ROUNDED_RECT{row, 5 * S, 5 * S}, g.Brush(id == typeSel ? C_SEL : C_HOVER));
+        dc->FillEllipse(D2D1::Ellipse(D2D1::Point2F(r.left + 16 * S, y + rh / 2), 5 * S, 5 * S), g.Brush(m.exts[id].color));
+        Text(m.exts[id].name.empty() ? T(L"(нет)", L"(none)") : L"." + m.exts[id].name, RC(r.left + 28 * S, y, r.right - 58 * S, y + rh), fSmall.Get(), C_TEXT);
+        wchar_t b[32]; _snwprintf_s(b, _TRUNCATE, L"%.1f %%", tot > 0 ? 100.0 * bytes / tot : 0.0);
+        Text(b, RC(r.right - 66 * S, y, r.right - 10 * S, y + rh), fR.Get(), C_DIM);
+        btns.push_back({row, B_LEGEND + (int)i});
+    }
+}
+
+void App::DrawMapButtons() {
+    auto* dc = g.dc();
+    float x = rcMap.right - 10 * S;
+    const float y0 = rcMap.top + 38 * S, y1 = y0 + 24 * S;
+    auto chip = [&](const wchar_t* t, int id, float w, bool on) {
+        const D2D1_RECT_F r = RC(x - w, y0, x, y1);
+        const bool hot = In(r, mx, my);
+        dc->FillRoundedRectangle(D2D1_ROUNDED_RECT{r, 7 * S, 7 * S}, g.Brush(on ? C_ACC : hot ? C_HOVER : C_CHIP, on ? 1.f : 0.92f));
+        Text(t, r, fC.Get(), on ? 0xFFFFFF : hot ? C_TEXT : C_DIM);
+        btns.push_back({r, id});
+        x -= w + 4 * S;
+    };
+    if (view == 9) { chip(T(L"Эмодзи", L"Emoji"), B_FUN, 78 * S, graph.Fun()); return; }
+    chip(T(L"быстрее", L"faster"), B_PACE2, 72 * S, gal.pace == 2);
+    chip(T(L"тихо", L"slow"), B_PACE1, 56 * S, gal.pace == 1);
+    chip(T(L"стоп", L"stop"), B_PACE0, 56 * S, gal.pace == 0);
+}
+
+// Everything about the thing under the cursor, next to the cursor.
+void App::DrawHoverCard() {
+    if (hover == NONE || hover == 0 || !model || hover >= model->n.size() || !model->Live(hover) || drag || !In(rcMap, mx, my)) return;
+    for (auto& b : btns) if (In(b.r, mx, my)) return;
+    const Model& m = *model;
+    const Node& n = m.n[hover];
+    const bool dir = m.IsDir(hover);
+    std::wstring name(m.Name(hover)), l1 = FormatSize(n.alloc), l2;
+    if (n.parent != NONE && n.parent < m.n.size() && m.n[n.parent].alloc && !(n.flags & NF_VOLROOT)) {
+        wchar_t b[64]; _snwprintf_s(b, _TRUNCATE, T(L"   ·   %.1f %% папки ", L"   ·   %.1f %% of "), 100.0 * n.alloc / m.n[n.parent].alloc);
+        l1 += b; l1 += std::wstring(m.Name(n.parent)).substr(0, 24);
+    }
+    if (dir) l2 = T(L"файлов: ", L"files: ") + FormatCount(n.files) + T(L"   ·   папок: ", L"   ·   folders: ") + FormatCount(n.folders);
+    else {
+        const std::wstring e = n.ext < m.exts.size() ? m.exts[n.ext].name : L"";
+        l2 = view == 9 && graph.Fun() ? std::wstring(FaceName(FaceOf(e), g_en)) : TypeName(e);
+        if (n.mtime) l2 += (l2.empty() ? L"" : L"   ·   ") + FmtDate(n.mtime);
+    }
+    const float most = 380 * S;
+    auto wide = [&](const std::wstring& t, IDWriteTextFormat* f) { DWRITE_TEXT_METRICS q{}; if (auto* l = tc.Get(g.dw(), f, t.data(), (UINT32)t.size(), most, 20 * S)) l->GetMetrics(&q); return std::min(most, q.widthIncludingTrailingWhitespace); };
+    const float w = std::max({wide(name, fB.Get()), wide(l1, fL.Get()), wide(l2, fL.Get())}) + 24 * S, h = 68 * S;
+    float x = mx + 18 * S, y = my + 20 * S;
+    if (x + w > rcMap.right - 6 * S) x = std::max(rcMap.left + 6 * S, mx - w - 12 * S);
+    if (y + h > rcMap.bottom - 30 * S) y = my - h - 12 * S;
+    auto* dc = g.dc();
+    const D2D1_ROUNDED_RECT rr{RC(x, y, x + w, y + h), 9 * S, 9 * S};
+    dc->FillRoundedRectangle(rr, g.Brush(0x0B0E13, 0.94f));
+    dc->DrawRoundedRectangle(rr, g.Brush(dir ? 0x4A5870 : FileColor(m, hover), 0.9f), 1.2f * S);
+    Text(name, RC(x + 12 * S, y + 6 * S, x + w - 8 * S, y + 25 * S), fB.Get(), 0xFFFFFF);
+    Text(l1, RC(x + 12 * S, y + 25 * S, x + w - 8 * S, y + 44 * S), fL.Get(), C_TEXT);
+    Text(l2, RC(x + 12 * S, y + 43 * S, x + w - 8 * S, y + 62 * S), fL.Get(), C_DIM);
 }
 
 void App::DrawTreemapLabels() {
@@ -2772,12 +2980,21 @@ void App::Render() {
             { double w0 = NowSec(); bub.Frame(*model, rcMap, hover, sel, hiExt); segWalk = (NowSec() - w0) * 1000; }
             g.DrawCircles(bub.inst.data(), bub.inst.size(), rcMap, hiExt);
             if (bub.needMore) animating = true;
-        } else if (view == 6) {
-            if (!lt.fitted) lt.FitAll(rcMap, true);
-            animating = lt.Animate(dt);
-            { double w0 = NowSec(); lt.Frame(*model, rcMap, hover, sel, S); segWalk = (NowSec() - w0) * 1000; }
-            g.DrawSegs(lt.segs.data(), lt.segs.size(), rcMap);
-            g.DrawCircles(lt.fruits.data(), lt.fruits.size(), rcMap, hiExt);
+        } else if (auto* z = Zm()) {
+            z->KeepFit(rcMap);
+            animating = z->Animate(dt);
+            // only the galaxy moves by itself, and only while the window is in use
+            const bool orbits = view == 7 && gal.pace > 0 && (perfMode || uiTest || !promoPath.empty() || (shotPath.empty() && GetForegroundWindow() == hwnd && !IsIconic(hwnd)));
+            if (drag != 16 && graph.Held()) graph.Drop();
+            // the graph settles by itself and then rests; on test shots time runs at a fixed pace
+            const double step = view == 9 ? (perfMode || !shotPath.empty() ? 1 / 60.0 : dt) : orbits ? dt : 0;
+            { double w0 = NowSec(); z->Frame(*model, rcMap, hover, sel, S, step); segWalk = (NowSec() - w0) * 1000; }
+            g.DrawTris(z->tris.data(), z->tris.size(), rcMap, hiExt);
+            g.DrawCircles(z->back.data(), z->back.size(), rcMap, NONE);
+            g.DrawSegs(z->segs.data(), z->segs.size(), rcMap);
+            g.DrawCircles(z->circles.data(), z->circles.size(), rcMap, hiExt);
+            if (z->needMore) animating = true;
+            if (orbits && gal.Turning() && !animating && !perfMode && !uiTest && promoPath.empty()) SetTimer(hwnd, 5, 15, nullptr);
         } else if (view == 5) {
             uint32_t root = MapRoot();
             bool effects = !city.bombs.empty() || !city.debris.empty();
@@ -2864,9 +3081,10 @@ void App::Render() {
     if (beforePresent) { g.EndUIOnly(); beforePresent(); g.EndFrame(false); return; }
     if (!shotPath.empty()) {
         shotFrames++;
+        if (shotMx >= 0 && shotFrames > 2) OnMouseMove(rcMap.left + (rcMap.right - rcMap.left) * shotMx, rcMap.top + (rcMap.bottom - rcMap.top) * shotMy);
         bool typesDone;
         { std::lock_guard<std::mutex> lk(typeMu); typesDone = typeQueue.empty(); }
-        bool stable = jobs.empty() && !building && model && !animating && (typesDone || shotFrames > 200);
+        bool stable = (shotMx < 0 || shotFrames > 40) && jobs.empty() && !building && model && !animating && (typesDone || shotFrames > 200);
         if (stable || shotFrames > 400) {
             g.Snapshot(shotPath.c_str());
             g.EndFrame(false);
@@ -2958,15 +3176,37 @@ void App::RunUiTest() {
         OnKey(VK_ESCAPE); for (int f = 0; f < 40; f++) { city.Animate(0.03); Render(); }
         step(L"city: orbit, zoom, hover, fly, bomb animation, reset");
     }
-    {
-        clickBtn(B_VIEW6); Render();
+    for (int vv : {B_VIEW6, B_VIEW7, B_VIEW8, B_VIEW9}) {
+        clickBtn(vv); Render();
+        ZoomMap& z = *Zm();
         float qx = (rcMap.left + rcMap.right) / 2, qy = (rcMap.top + rcMap.bottom) / 2;
-        for (int k = 0; k < 25; k++) { OnWheel(qx, qy - 100, 120); lt.Animate(0.05); Render(); }
+        for (int k = 0; k < 40; k++) { OnWheel(qx + 30, qy - 60, 120); z.Animate(0.05); Render(); }
         OnMouseDown(qx, qy, false); for (int k = 0; k < 15; k++) { OnMouseMove(qx + k * 9, qy + k * 4); Render(); } OnMouseUp(qx + 135, qy + 60);
         for (int k = 0; k < 20; k++) { OnMouseMove(qx + k * 11 - 100, qy - k * 9); Render(); }
-        OnMouseDown(qx, qy, true); OnMouseUp(qx, qy); for (int f = 0; f < 30; f++) { lt.Animate(0.03); Render(); }
-        OnKey(VK_ESCAPE); for (int f = 0; f < 30; f++) { lt.Animate(0.03); Render(); }
-        step(L"ltree: zoom, pan, hover, fly, esc");
+        OnMouseDown(qx, qy, true); OnMouseUp(qx, qy); for (int f = 0; f < 30; f++) { z.Animate(0.03); Render(); }
+        OnKey(VK_BACK); for (int f = 0; f < 30; f++) { z.Animate(0.03); Render(); }
+        for (int r = 1; r < 6; r++) { OnMouseDown(rcList.left + 150 * S, rowY(r), false); OnMouseUp(rcList.left + 150 * S, rowY(r)); for (int f = 0; f < 10; f++) { z.Animate(0.05); Render(); } }
+        OnKey(VK_ESCAPE); for (int f = 0; f < 30; f++) { z.Animate(0.03); Render(); }
+        step(vv == B_VIEW6 ? L"ltree: zoom, pan, hover, fly, back, rows, esc" : vv == B_VIEW7 ? L"galaxy: same" : vv == B_VIEW8 ? L"glass: same" : L"graph: same");
+    }
+    {
+        // the graph: every kind of dot is pulled about, opened and closed, with and without emoji
+        for (int pass = 0; pass < 2; pass++) {
+            for (int f = 0; f < 60; f++) Render();
+            for (int k = 0; k < 12; k++) {
+                std::vector<D2D1_POINT_2F> at;
+                for (auto& c : graph.circles) if (In(RC(rcMap.left + 40, rcMap.top + 80 * S, rcMap.right - 40, rcMap.bottom - 40), c.cx, c.cy)) at.push_back({c.cx, c.cy});
+                if (at.empty()) break;
+                const auto q = at[(size_t)k * 7919 % at.size()];
+                OnMouseMove(q.x, q.y); OnMouseDown(q.x, q.y, false);
+                for (int i = 0; i < 12; i++) { OnMouseMove(q.x + i * 9, q.y - i * 6); Render(); }
+                OnMouseUp(q.x + 99, q.y - 66);
+                if (uint32_t n = graph.Pick(q.x + 99, q.y - 66); n != NONE && model->IsDir(n)) { OnMouseDown(q.x + 99, q.y - 66, true); OnMouseUp(q.x + 99, q.y - 66); }
+                for (int i = 0; i < 8; i++) Render();
+            }
+            OnKey('E'); OnKey(VK_ESCAPE);
+        }
+        step(L"graph: drag dots, open and close folders, emoji");
     }
     for (int vv : {B_VIEW3, B_VIEW4}) {
         clickBtn(vv); Render();
@@ -3088,7 +3328,7 @@ void App::RunPromo() {
     frames(3.4, [&](int i, int) { if (i == 30 && proj != NONE) sv.ZoomTo(m, proj); if (i > 110) sv.ZoomAt(1.012, rcMap.left + (rcMap.right - rcMap.left) * 0.3f, rcMap); });
     // 6. L-tree
     view = 6; Layout(); lt.Reset(BubbleRoot()); lt.FitAll(rcMap, true);
-    cap(L"L-Tree", L"Folders grow as branches, files hang as fruit");
+    cap(L"L-Tree", L"Folders grow as branches, files are the leaves");
     frames(4.2, [&](int i, int) {
         if (i > 40) lt.ZoomAt(1.006, (rcMap.left + rcMap.right) / 2 + 60 * S, rcMap.top + (rcMap.bottom - rcMap.top) * 0.34f, rcMap);
     });
@@ -3155,6 +3395,20 @@ void App::RunPerf() {
     stats(L"  walk+pack", tw); stats(L"  ui+labels (d2d)", tu); stats(L"  present", tp);
     _snwprintf_s(b, _TRUNCATE, L"bubbles overview: %zu circles\n", bub.inst.size()); out += b;
     stats(L"bubbles: pan overview", t); t.clear();
+    for (int vv : {6, 7, 8, 9}) {
+        view = vv; Layout();
+        ZoomMap& z = *Zm();
+        z.Reset(BubbleRoot()); z.FitAll(rcMap, true);
+        const wchar_t* nm = vv == 6 ? L"ltree" : vv == 7 ? L"galaxy" : vv == 8 ? L"glass" : L"graph";
+        double w0 = NowSec(); int first = 0;
+        do { Render(); first++; } while (z.needMore && first < 2000);
+        _snwprintf_s(b, _TRUNCATE, L"%s: overview laid out in %.0f ms over %d frames, %zu folders, %zu shapes\n", nm, (NowSec() - w0) * 1000, first, z.Cached(), z.segs.size() + z.circles.size() + z.back.size() + z.tris.size()); out += b;
+        t.clear();
+        for (int i = 0; i < 200; i++) { Render(); t.push_back(renderMs); }
+        stats((std::wstring(nm) + L": overview").c_str(), t); t.clear();
+        for (int i = 0; i < 300; i++) { z.ZoomAt(i < 200 ? 1.03 : 0.95, (rcMap.left + rcMap.right) / 2 + 40, (rcMap.top + rcMap.bottom) / 2 - 60, rcMap); Render(); t.push_back(renderMs); }
+        stats((std::wstring(nm) + L": continuous zoom").c_str(), t); t.clear();
+    }
     view = 3; Layout(); sv.Reset(BubbleRoot());
     for (int i = 0; i < 200; i++) { if (i % 40 == 0 && !sv.hits.empty()) { sv.ZoomTo(*model, sv.hits[std::min<size_t>(sv.hits.size() - 1, 3)].node); } sv.Animate(1 / 60.0); Render(); t.push_back(renderMs); }
     _snwprintf_s(b, _TRUNCATE, L"sun: %zu segments last frame\n", sv.arcs.size()); out += b;
@@ -3238,8 +3492,10 @@ void App::OnMouseDown(float x, float y, bool dbl) {
                 if (model && !building) RequestBuild();  // renames the virtual root
                 SaveSettings();
             } break;
-            case B_VIEW6:
-                view = 6; Layout();
+            case B_PACE0: case B_PACE1: case B_PACE2: gal.pace = b.id - B_PACE0; SaveSettings(); break;
+            case B_FUN: graph.SetFun(!graph.Fun()); SaveSettings(); break;
+            case B_VIEW6: case B_VIEW7: case B_VIEW8: case B_VIEW9:
+                view = b.id == B_VIEW6 ? 6 : b.id == B_VIEW7 ? 7 : b.id == B_VIEW8 ? 8 : 9; Layout();
                 SaveSettings();
                 break;
             case B_VIEW5:
@@ -3255,6 +3511,12 @@ void App::OnMouseDown(float x, float y, bool dbl) {
                 view = b.id - B_VIEW0; Layout();
                 if (view == 1 && sel != NONE && model) { bub.FitAll(rcMap, true); }
                 SaveSettings();
+                break;
+            default:
+                if (b.id >= B_LEGEND && b.id < B_LEGEND + (int)legend.size()) {
+                    const int e = legend[b.id - B_LEGEND].first;
+                    if (typeSel == e) { typeSel = -1; hiExt = NONE; } else { typeSel = e; hiExt = (uint32_t)e; }
+                }
                 break;
             case B_TAB_TREE: leftTab = 0; filterFocus = false; break;
             case B_TAB_FILES:
@@ -3346,9 +3608,11 @@ void App::OnMouseDown(float x, float y, bool dbl) {
                 }
                 drag = 0;
             }
-        } else if (view == 6) {
+        } else if (auto* z = Zm()) {
             drag = 15;
-            if (dbl) { int hh = lt.Hit(x, y); if (hh >= 0) { uint32_t n = lt.hits[hh].node; Reveal(n, false); if (!model->IsDir(n)) OpenItem(n); else lt.FlyTo(n, rcMap); } drag = 0; }
+            if (view == 9 && dbl && graph.Toggle(x, y)) { drag = 0; if (uint32_t n = hover; n != NONE) Reveal(n, false); }
+            else if (view == 9 && !dbl && graph.Grab(x, y)) drag = 16;
+            else if (dbl) { uint32_t n = z->Pick(x, y); if (n != NONE) { Reveal(n, false); if (!model->IsDir(n)) OpenItem(n); else z->FlyTo(*model, n, rcMap); } drag = 0; }
         } else if (view == 5) {
             drag = (GetKeyState(VK_SHIFT) & 0x8000) ? 14 : 13;  // orbit, or pan with Shift
             if (drag == 13) { city.SetPivot(x, y); city.velYaw = city.velPitch = 0; city.dragging = true; lastDragMove = NowSec(); }
@@ -3374,7 +3638,8 @@ void App::OnMouseUp(float x, float y) {
         if (h >= 0) Reveal(bub.drawn[h].node, false);
     }
     city.dragging = false;
-    if (drag == 15 && !panMoved && model) { int hh = lt.Hit(x, y); if (hh >= 0) Reveal(lt.hits[hh].node, false); }
+    if (drag == 16) graph.Drop();
+    if ((drag == 15 || drag == 16) && !panMoved && model && Zm()) { uint32_t n = Zm()->Pick(x, y); if (n != NONE) Reveal(n, false); }
     if ((drag == 13 || drag == 14) && !panMoved && model) {
         int p = city.Pick(x, y);
         if (p >= 0) Reveal(city.boxes[p].node, false);
@@ -3434,7 +3699,11 @@ void App::OnMouseMove(float x, float y) {
         return;
     case 15:
         if (std::fabs(x - downX) + std::fabs(y - downY) > 3 * S) panMoved = true;
-        if (panMoved) { lt.Pan(x - px, y - py); Invalidate(); }
+        if (panMoved && Zm()) { Zm()->Pan(x - px, y - py); Invalidate(); }
+        return;
+    case 16:
+        if (std::fabs(x - downX) + std::fabs(y - downY) > 3 * S) panMoved = true;
+        if (panMoved) { graph.DragTo(x, y); SetCursor(LoadCursorW(nullptr, IDC_HAND)); Invalidate(); }
         return;
     case 20:
         panMoved = true;
@@ -3462,11 +3731,13 @@ void App::OnMouseMove(float x, float y) {
     if (model && In(rcMap, x, y)) {
         if (view == 1) { int h = bub.HitDrawn(x, y); if (h >= 0) nh = bub.drawn[h].node; }
         else if (view == 5) { int p = city.Pick(x, y); if (p >= 0) nh = city.boxes[p].node; }
-        else if (view == 6) { int hh = lt.Hit(x, y); if (hh >= 0) nh = lt.hits[hh].node; }
+        else if (auto* z = Zm()) nh = z->Pick(x, y);
         else if (view >= 3) { int h = sv.Hit(x, y); if (h >= 0) nh = sv.hits[h].node; }
         else { int h = tm.Hit(x, y); if (h >= 0) nh = tm.rects[h].node; }
     }
     bool overToolbar = In(rcTool, x, y);
+    // the card at the cursor and the buttons on the map follow the mouse
+    if (Zm() && model && In(rcMap, x, y) && (nh != NONE || view == 7 || view == 9)) Invalidate();
     if (nh != hover || overToolbar) { hover = nh; if (nh != NONE) status.clear(); Invalidate(); }
     // cursor
     LPCWSTR cur = IDC_ARROW;
@@ -3487,7 +3758,7 @@ void App::OnWheel(float x, float y, int delta) {
         Invalidate();
         return;
     }
-    if (view == 6 && In(rcMap, x, y)) { lt.ZoomAt(std::pow(1.0018, delta), x, y, rcMap); Invalidate(); return; }
+    if (Zm() && In(rcMap, x, y)) { Zm()->ZoomAt(std::pow(1.0018, delta), x, y, rcMap); Invalidate(); return; }
     if (view == 5 && In(rcMap, x, y)) { city.ZoomAt(std::pow(1.0016, -delta), x, y); Invalidate(); return; }
     if (view == 4 && In(rcMap, x, y)) { sv.ZoomAt(std::pow(1.0025, delta), x, rcMap); Invalidate(); return; }
     if (view == 3 && In(rcMap, x, y) && model) {
@@ -3513,7 +3784,7 @@ void App::OnRightClick(float x, float y) {
     } else if (In(rcMap, x, y)) {
         if (view == 1) { int h = bub.HitDrawn(x, y); if (h >= 0) node = bub.drawn[h].node; }
         else if (view == 5) { int p = city.Pick(x, y); if (p >= 0) node = city.boxes[p].node; }
-        else if (view == 6) { int hh = lt.Hit(x, y); if (hh >= 0) node = lt.hits[hh].node; }
+        else if (auto* z = Zm()) node = z->Pick(x, y);
         else if (view >= 3) { int h = sv.Hit(x, y); if (h >= 0) node = sv.hits[h].node; }
         else { int h = tm.Hit(x, y); if (h >= 0) node = tm.rects[h].node; }
     }
@@ -3565,7 +3836,8 @@ void App::OnKey(WPARAM vk) {
     if (vk == '4' && ctrl) { view = 3; Layout(); Invalidate(); return; }
     if (vk == '5' && ctrl) { view = 4; Layout(); Invalidate(); return; }
     if (vk == '6' && ctrl) { view = 5; Layout(); Invalidate(); return; }
-    if (vk == '7' && ctrl) { view = 6; Layout(); Invalidate(); return; }
+    if (vk >= '7' && vk <= '9' && ctrl) { view = 6 + (int)(vk - '7'); Layout(); Invalidate(); return; }
+    if (vk == '0' && ctrl) { view = 9; Layout(); Invalidate(); return; }
     if (!model) return;
     if (vk == 'A' && ctrl) {
         picked.clear();
@@ -3574,9 +3846,13 @@ void App::OnKey(WPARAM vk) {
         if (!picked.empty()) { if (!picked.contains(sel)) sel = *picked.begin(); selectionAnchor = sel; }
         Invalidate(); return;
     }
-    if (view == 6 && (vk == VK_BACK || vk == VK_ESCAPE)) {
-        if (vk == VK_ESCAPE || sel == NONE) lt.FitAll(rcMap, false);
-        else { uint32_t p = model->n[sel].parent; if (p != NONE && p != 0) { lt.FlyTo(p, rcMap); Reveal(p, false); } }
+    if (view == 7 && vk == 'P') { gal.pace = gal.pace ? 0 : 1; SaveSettings(); Invalidate(); return; }
+    if (view == 9 && vk == 'E' && !ctrl) { graph.SetFun(!graph.Fun()); SaveSettings(); Invalidate(); return; }
+    if (auto* z = Zm(); z && (vk == VK_BACK || vk == VK_ESCAPE)) {
+        z->KeepFit(rcMap);
+        uint32_t p = vk == VK_BACK && sel != NONE && sel != z->root ? model->n[sel].parent : NONE;
+        if (p == NONE) z->FitAll(rcMap, false);
+        else { z->FlyTo(*model, p, rcMap); if (p != 0) Reveal(p, false); }
         Invalidate(); return;
     }
     if (view == 5 && (vk == VK_BACK || vk == VK_ESCAPE)) {
@@ -3621,7 +3897,7 @@ void App::OnKey(WPARAM vk) {
             break;
         case VK_RETURN: if (sel != NONE) { if (!model->IsDir(sel)) OpenItem(sel); else if (Side()) FlyMap(sel); else ShowInExplorer(sel); } break;
         }
-        if ((view == 1 || view == 5 || view == 6) && (vk == VK_DOWN || vk == VK_UP) && sel != NONE && model->IsDir(sel)) FlyMap(sel);  // sun/flame only highlight
+        if ((view == 1 || view == 5 || Zm()) && (vk == VK_DOWN || vk == VK_UP) && sel != NONE && model->IsDir(sel)) FlyMap(sel);  // sun/flame only highlight
     } else {
         int r = fileSel;
         switch (vk) {
@@ -3715,8 +3991,8 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     case WM_KILLFOCUS: if (a) a->spaceDown = false; break;
     case WM_CHAR: if (a) a->OnChar((wchar_t)wp); return 0;
-    case WM_TIMER: if (a) { if (wp == 2) a->Render(); else if (wp == 3) a->BackgroundTick(); else if (wp == 4) { a->BumpMap(true); a->Invalidate(); } else a->Invalidate(); } return 0;
-    case WM_ACTIVATE: if (a && LOWORD(wp) != WA_INACTIVE) a->diskRefresh.RequestSpace(); break;
+    case WM_TIMER: if (a) { if (wp == 2) a->Render(); else if (wp == 3) a->BackgroundTick(); else if (wp == 4) { a->BumpMap(true); a->Invalidate(); } else { if (wp == 5) KillTimer(h, 5); a->Invalidate(); } } return 0;
+    case WM_ACTIVATE: if (a && LOWORD(wp) != WA_INACTIVE) { a->diskRefresh.RequestSpace(); if (a->view == 7) SetTimer(h, 5, 60, nullptr); } break;
     case WM_DISKREFRESH: if (a) a->OnDiskRefresh(); return 0;
     case WM_SCANDONE: if (a) a->OnScanDone(); return 0;
     case WM_MODELREADY: if (a) a->OnModel((Model*)lp); return 0;
@@ -3810,7 +4086,8 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int show) {
                 if (!t.empty()) targets.push_back(t);
             }
         }
-        else if (s == L"--view" && i + 1 < argc) { std::wstring v = argv[++i]; app.view = v == L"bubbles" ? 1 : v == L"tiles" ? 2 : v == L"sun" ? 3 : v == L"flame" ? 4 : v == L"city" ? 5 : v == L"ltree" ? 6 : 0; }
+        else if (s == L"--view" && i + 1 < argc) { std::wstring v = argv[++i]; app.view = v == L"bubbles" ? 1 : v == L"tiles" ? 2 : v == L"sun" ? 3 : v == L"flame" ? 4 : v == L"city" ? 5 : v == L"ltree" ? 6 : v == L"galaxy" ? 7 : v == L"glass" ? 8 : v == L"graph" ? 9 : v == L"emoji" ? 9 : 0; if (v == L"emoji") app.graph.SetFun(true); }
+        else if (s == L"--mouse" && i + 1 < argc) { swscanf_s(argv[++i], L"%f,%f", &app.shotMx, &app.shotMy); }  // 0..1 of the map
         else if (s == L"--shot" && i + 1 < argc) { app.shotPath = argv[++i]; hidden = true; }
         else if (s == L"--size" && i + 1 < argc) { swscanf_s(argv[++i], L"%dx%d", &W, &H); }
         else if (s == L"--files" ) app.leftTab = 1;

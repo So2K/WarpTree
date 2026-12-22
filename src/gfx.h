@@ -37,9 +37,17 @@ struct SegInst {           // tapered capsule: a branch of the L-tree (screen pi
     float x0, y0, x1, y1;
     float r0, r1;
     uint32_t color;
-    uint32_t flags;            // 16 selected, 32 hovered
+    uint32_t flags;            // 16 selected, 32 hovered, 128 flat line (bits 8-15: opacity)
 };
 static_assert(sizeof(SegInst) == 32, "seg");
+
+struct TriInst {           // one facet of a stained-glass cell: centre a, edge b-c (screen pixels)
+    float ax, ay, bx, by, cx, cy;
+    float h, size;             // distance from the centre to the edge; inner radius of the cell
+    uint32_t color, flags;     // 16 selected, 32 hovered, 64 folder frame
+    uint32_t ext;
+};
+static_assert(sizeof(TriInst) == 44, "tri");
 
 // 16-byte packed city box ("primitive data"): coordinates in 1/16 world units, colour + flags in one word.
 struct PackedBox { uint32_t xy0, xy1, z01, colFlags; };
@@ -56,7 +64,7 @@ inline PackedBox PackBox(const BoxInst& b) {
 struct CircleInst {        // bubble
     float cx, cy, r, rim;
     uint32_t color;
-    uint32_t kind;   // 0 dir bubble, 1 file ball, 2 "other" cluster; +16 = selected, +32 = hovered
+    uint32_t kind;   // 0 dir bubble, 1 file ball, 2 "other" cluster, 3 glow, 4 orbit line, 5 planet (rim = angle to its star), 6 star, 7 asteroid belt, 8 spiral (rim = turn), 9 flat dot; +16 = selected, +32 = hovered
     uint32_t ext;
     float depthFade;
 };
@@ -72,6 +80,7 @@ public:
     void DrawCircles(const CircleInst* c, size_t n, D2D1_RECT_F clip, uint32_t hiExt);
     void DrawArcs(const ArcInst* a, size_t n, D2D1_RECT_F clip);
     void DrawSegs(const SegInst* s, size_t n, D2D1_RECT_F clip);
+    void DrawTris(const TriInst* t, size_t n, D2D1_RECT_F clip, uint32_t hiExt);
     // viewProj: row-major 4x4 (DirectXMath layout), eye: camera position; fogNear/Far in world units
     void DrawBoxes(const BoxInst* b, size_t n, D2D1_RECT_F vp, const float* viewProj, const float* eye, float fogNear, float fogFar, uint32_t bg);
     // Static city: the whole set lives on the GPU; only changed boxes are re-sent.
@@ -121,6 +130,8 @@ private:
     ComPtr<ID3D11VertexShader> vsBoxP, vsSeg;
     ComPtr<ID3D11PixelShader> psSeg;
     ComPtr<ID3D11Buffer> segBuf; ComPtr<ID3D11ShaderResourceView> segSrv; UINT segCap = 0;
+    ComPtr<ID3D11VertexShader> vsTri; ComPtr<ID3D11PixelShader> psTri;
+    ComPtr<ID3D11Buffer> triBuf; ComPtr<ID3D11ShaderResourceView> triSrv; UINT triCap = 0;
     UINT visCap = 0;
     struct TQ { ComPtr<ID3D11Query> dis, t0, t1; bool used = false; };
     TQ tq[4]; int tqi = 0;

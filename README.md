@@ -2,7 +2,7 @@
 
 Disk space analyzer for Windows. It reads the NTFS master file table straight from the disk, so a drive with a million files is indexed in under a second. Every view draws only what is visible on screen, so it stays smooth with tens of millions of files.
 
-Six ways to look at a drive: a classic treemap with file types, nested bubbles, a sunburst, a flame graph, an L-tree where folders are branches and files are fruit, and a 3D city where you can drop a bomb on a file (it goes to the Recycle Bin).
+Ten ways to look at a drive: a classic treemap with file types, the same treemap on the whole window, nested bubbles, a sunburst, a flame graph, an L-tree where folders are branches and files are leaves, a galaxy where files orbit their folders, a stained glass window, a graph you can pull about, and a 3D city where you can drop a bomb on a file (it goes to the Recycle Bin).
 
 ![WarpTree in motion](media/warptree-preview.gif)
 
@@ -14,6 +14,8 @@ Full 36-second tour: [media/warptree-promo.mp4](media/warptree-promo.mp4)
 |---|---|
 | ![Bubbles](media/bubbles.png) | ![Sunburst](media/sunburst.png) |
 | ![3D City](media/city.png) | ![L-Tree](media/ltree.png) |
+| ![Galaxy](media/galaxy.png) | ![Glass](media/glass.png) |
+| ![Graph](media/graph.png) | ![Graph with emoji](media/graph-emoji.png) |
 
 Screenshots use the built-in demo drive (`WarpTree.exe --demo`), not real files.
 
@@ -28,7 +30,7 @@ Measured on one PC (NVMe drives, 32 threads):
 | 3.5 TB drive | 9.69 million | 4.2 s | |
 | all three at once | 14.4 million | 4.9 s, first drive shown after 1.2 s | |
 
-Frame time on 14.4 million items stays at 1 to 4 ms of CPU in every view. Name search over 12 million files runs on a worker thread while you type: a pass over 1.1 million names takes about 2 to 7 ms, and each further letter searches only inside the previous results.
+Frame time on 14.4 million items stays at 1 to 4 ms of CPU in most views. Glass is heavier: about 18 ms for an overview of three drives, which is some 140,000 facets. Name search over 12 million files runs on a worker thread while you type: a pass over 1.1 million names takes about 2 to 7 ms, and each further letter searches only inside the previous results.
 
 How it gets there:
 
@@ -47,7 +49,10 @@ How it gets there:
 - Tiles: the treemap on the whole window.
 - Sunburst: click a ring to go inside, click the centre to go up.
 - Flame: rows from the top down. Wheel zooms horizontally, drag pans.
-- L-Tree: branch thickness follows the size of the folder (area is kept at every fork), files hang as fruit coloured by type.
+- L-Tree: branch thickness follows the size of the folder, files are clusters of leaves coloured by type. Crowns never overlap. Wheel zooms into any branch.
+- Galaxy: each folder is a star, its files and subfolders orbit it. The camera follows the system you zoom into. It turns slowly and stops when the cursor is on something; the buttons on the map set the speed, P stops it.
+- Graph: folders and files as dots on threads. Drag any dot and the rest follows. Double-click opens or closes a folder, hovering lights up the way to the root. Press E for emoji: pictures are strawberries, videos are bananas.
+- Glass: a Voronoi treemap. The area of a pane is the size of the file, frames are folders, colour is the file type.
 - 3D City: drag orbits around the point under the cursor with inertia, right or middle button pans, wheel zooms into the point, WASD/QE/RF fly. Press B to drop a bomb on the selected file.
 - Search tab: files and folders by size. Search by name, several words, or `*.ext`. Folder totals are already in the index, so their size appears with the result.
 
@@ -101,7 +106,7 @@ WarpTree.exe --promo out.mp4 --lang en --size 1920x1080 (needs ffmpeg in PATH)
 
 ## На русском
 
-WarpTree показывает, что занимает место на дисках. Он читает таблицу MFT прямо с диска: миллион файлов индексируется меньше чем за секунду. Есть шесть режимов: классика с treemap и типами файлов, пузыри, солнце, пламя, L-дерево (папки растут ветками, файлы висят плодами) и 3D-город, где на файл можно сбросить бомбу (он уйдёт в корзину). Двойной клик открывает файл, Del удаляет в корзину, Shift+Del удаляет навсегда, дерево обновляется сразу. Язык переключается кнопкой RU/EN.
+WarpTree показывает, что занимает место на дисках. Он читает таблицу MFT прямо с диска: миллион файлов индексируется меньше чем за секунду. Есть десять режимов: классика с treemap и типами файлов, плитки на всё окно, пузыри, солнце, пламя, L-дерево (папки растут ветками, файлы висят листьями), галактика (файлы летают по орбитам вокруг папок), граф (узлы можно таскать мышкой, а файлы показать эмодзи), витраж (площадь стекла равна размеру файла) и 3D-город, где на файл можно сбросить бомбу (он уйдёт в корзину). Двойной клик открывает файл, Del удаляет в корзину, Shift+Del удаляет навсегда, дерево обновляется сразу. Язык переключается кнопкой RU/EN.
 
 ## License
 

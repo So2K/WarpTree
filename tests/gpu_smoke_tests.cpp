@@ -46,7 +46,7 @@ int main() {
     if (!app.model || app.model->vols.empty()) return 3;
     const uint32_t root = app.model->vols[0].node;
     app.expanded.assign(app.model->n.size(),0); app.expanded[root] = 1; app.BuildRows();
-    app.bub.Reset(root); app.sv.Reset(root); app.lt.Reset(root);
+    app.bub.Reset(root); app.sv.Reset(root); app.lt.Reset(root); app.gal.Reset(root); app.glass.Reset(root); app.graph.Reset(root);
     Drive drive{}; drive.letter=L'X'; drive.label=L"Synthetic demo"; drive.fs=L"NTFS"; drive.total=1600ull<<30; drive.freeBytes=240ull<<30; drive.type=DRIVE_FIXED;
     app.drives.push_back(drive);
     std::vector<uint8_t> pixels;
@@ -58,8 +58,8 @@ int main() {
         readOk=false; snapshotOk=true; app.Render();
         return readOk && snapshotOk && pixels.size()==1280*800*4;
     };
-    for (int view=0; view<7; ++view) {
-        app.view=view; app.Layout();
+    for (int view=0; view<10; ++view) {
+        app.view=view; app.Layout(); app.fixedDt = view == 9 ? 1 / 60.0 : 1e-12;
         for(int frame=0;frame<12;++frame) render();
         const std::wstring name=L"view-"+std::to_wstring(view)+L".png";
         const bool ok=render(name.c_str());
@@ -68,10 +68,11 @@ int main() {
             for(int x=(int)app.rcMap.left+5;x<(int)app.rcMap.right-5;x+=4) {
                 uint32_t c;memcpy(&c,pixels.data()+((size_t)y*1280+x)*4,4);colors.insert(c);
             }
-        const size_t instances=view==1?app.bub.inst.size():view==5?app.city.statics.size():view==6?app.lt.segs.size()+app.lt.fruits.size():view==3?app.sv.arcs.size():view==4?app.sv.rects.size():app.tm.inst.size();
+        const size_t instances=view==1?app.bub.inst.size():view==5?app.city.statics.size():view==6?app.lt.segs.size()+app.lt.circles.size():view>=7?app.Zm()->circles.size()+app.Zm()->tris.size():view==3?app.sv.arcs.size():view==4?app.sv.rects.size():app.tm.inst.size();
         char label[128];sprintf_s(label,"actual GPU view %d renders nonempty geometry and pixel readback (%zu instances)",view,instances);
         check(ok && instances>0 && colors.size()>8,label);
     }
+    app.fixedDt = 1e-12;
     app.view=1;app.sel=app.hover=NONE;app.leftTab=0;render();
     uint32_t bubbleTarget=NONE;float bubbleX=0,bubbleY=0;
     for(const auto& d:app.bub.drawn) {

@@ -16,7 +16,7 @@ set "WARP_RESPONSE_FLAGS=/DWT_RESPONSE_BASELINE"
 set "WARP_RESPONSE_TAG=baseline"
 :build
 cl /nologo /O2 /Gy /W3 /EHsc /std:c++20 /utf-8 /MT /DUNICODE /D_UNICODE /arch:AVX2 %WARP_RESPONSE_FLAGS% ^
- tests\responsiveness_tests.cpp src\gfx.cpp src\views.cpp src\slices.cpp src\city.cpp src\search.cpp src\ltree.cpp src\demo.cpp src\updater.cpp src\model.cpp src\scan.cpp src\scan_mft.cpp src\scan_walk.cpp src\bench.cpp src\crash.cpp src\disk_refresh.cpp ^
+ tests\responsiveness_tests.cpp src\gfx.cpp src\views.cpp src\slices.cpp src\city.cpp src\search.cpp src\ltree.cpp src\galaxy.cpp src\glass.cpp src\graph.cpp src\demo.cpp src\updater.cpp src\model.cpp src\scan.cpp src\scan_mft.cpp src\scan_walk.cpp src\bench.cpp src\crash.cpp src\disk_refresh.cpp ^
  /Fobuild\responsiveness-tests\ /Fe:build\responsiveness-tests\responsiveness_%WARP_RESPONSE_TAG%.exe /link /OPT:REF /OPT:ICF ^
  user32.lib gdi32.lib shell32.lib ole32.lib oleaut32.lib d2d1.lib dwrite.lib d3d11.lib dxgi.lib d3dcompiler.lib windowscodecs.lib dwmapi.lib advapi32.lib uxtheme.lib dbghelp.lib shlwapi.lib winhttp.lib || exit /b 1
 build\responsiveness-tests\responsiveness_%WARP_RESPONSE_TAG%.exe
