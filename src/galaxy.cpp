@@ -16,8 +16,8 @@ const Galaxy::Layout* Galaxy::Get(const Model& m, uint32_t node, bool must) {
     double rest = 0;
     for (uint32_t j = 0; j < n.count; j++) {
         uint32_t c = k[j];
-        if (!m.Live(c) || !m.n[c].alloc) continue;
-        double a = (double)m.n[c].alloc;
+        if (!m.Live(c) || !m.Share(c)) continue;
+        double a = (double)m.Share(c);
         if (L.bodies.size() < 220 && a * 6000 >= (double)n.alloc) L.bodies.push_back({c, (float)std::sqrt(a / (double)n.alloc), 0, 0, 0});
         else rest += a;
     }

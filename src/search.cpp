@@ -126,7 +126,7 @@ bool RunSearch(const Model& m, const uint32_t* src, size_t n, const SearchQuery&
     const wchar_t* NM = m.names.data();
     auto work = [&] {
         size_t b;
-        while ((b = next.fetch_add(1)) < nb) {
+        try { while ((b = next.fetch_add(1)) < nb) {
             if (gen.load(std::memory_order_relaxed) != myGen) { cancelled = true; return; }
             auto& v = parts[b];
             size_t a = b * BLOCK, e = std::min(n, a + BLOCK);
@@ -140,10 +140,10 @@ bool RunSearch(const Model& m, const uint32_t* src, size_t n, const SearchQuery&
                 for (auto& t : q.terms) if (!Contains(NM + x.nameOff, x.nameLen, t)) { ok = false; break; }
                 if (ok) v.push_back(i);
             }
-        }
+        } } catch (...) { cancelled = true; }  // out of memory
     };
     std::vector<std::thread> ws;
-    for (unsigned t = 1; t < T; t++) ws.emplace_back(work);
+    try { for (unsigned t = 1; t < T; t++) ws.emplace_back(work); } catch (...) {}  // fewer threads are fine too
     work();
     for (auto& w : ws) w.join();
     if (cancelled) return false;

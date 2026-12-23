@@ -31,7 +31,8 @@ public:
     std::vector<std::pair<uint32_t, double>> sinking;  // node, progress 0..1
     double flash = 0;
 
-    void Build(const Model& m, uint32_t root);
+    void Build(const Model& m, uint32_t root, const std::atomic<bool>* quit = nullptr);
+    void Take(City& other);  // the houses of a city built on another thread
     void ResetCamera();
     void Frame(D2D1_RECT_F viewport, uint32_t hover, uint32_t sel);
     bool Animate(double dt);     // camera + effects; true while anything moves

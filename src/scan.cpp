@@ -12,6 +12,10 @@ std::shared_ptr<VolScan> ScanTarget(const std::wstring& targetIn, bool forceWalk
     s->root = t;
     wchar_t volName[MAX_PATH + 1] = {}, fsName[MAX_PATH + 1] = {};
     std::wstring volRoot = isDrive ? t : t.substr(0, 3);
+    if (!isDrive) {  // a network folder, or a drive mounted into a folder
+        std::vector<wchar_t> at(t.size() + 3);
+        if (GetVolumePathNameW(t.c_str(), at.data(), (DWORD)at.size())) volRoot = at.data();
+    }
     if (GetVolumeInformationW(volRoot.c_str(), volName, MAX_PATH, nullptr, nullptr, nullptr, fsName, MAX_PATH)) {
         s->label = volName; s->fs = fsName;
     }

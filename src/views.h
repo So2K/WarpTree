@@ -14,6 +14,7 @@ public:
     float bx0 = 0, by0 = 0, bx1 = 0, by1 = 0;
     uint64_t builtVersion = ~0ull;
     double buildMs = 0;
+    const std::atomic<bool>* quit = nullptr;  // laid out on another thread: the result is not wanted any more
     void Build(const Model& m, uint32_t root, float x0, float y0, float x1, float y1);
     int Hit(float x, float y) const;
     int Find(const Model& m, uint32_t node) const;  // rect index of node or nearest visible ancestor
@@ -35,22 +36,25 @@ public:
     std::unordered_map<uint32_t, std::vector<PackItem>> packs;
     double camX = 0, camY = 0, camS = 1;   // world -> screen: s = (w - cam) * camS + viewCenter
     double tX = 0, tY = 0, tS = 1;
-    bool fitted = false;
+    bool fitted = false, whole = true;     // whole: nobody has moved the camera since everything was fitted
+    D2D1_RECT_F fitVp{};
     uint32_t root = NONE;
     uint32_t focus = NONE;
     std::vector<CircleInst> inst;
     std::vector<Drawn> drawn;
+    float bar = 0;  // height of the path bar over the map: the whole picture stays below it
     struct Label { uint32_t node; float x, y, r; bool dir; };
     std::vector<Label> labels;
     bool needMore = false;
 
-    void Reset(uint32_t rootNode) { packs.clear(); root = rootNode; fitted = false; focus = rootNode; }
+    void Reset(uint32_t rootNode) { packs.clear(); root = rootNode; fitted = false; whole = true; focus = rootNode; }
     void Frame(const Model& m, D2D1_RECT_F vp, uint32_t hover, uint32_t sel, uint32_t hiExt);
     bool Animate(double dt);  // true while still moving
     void FitAll(D2D1_RECT_F vp, bool instant);
     void FlyTo(const Model& m, uint32_t node, D2D1_RECT_F vp);
     void ZoomAt(double factor, float px, float py, D2D1_RECT_F vp);
-    void Pan(float dx, float dy) { camX -= dx / camS; camY -= dy / camS; tX = camX; tY = camY; }
+    void Pan(float dx, float dy) { camX -= dx / camS; camY -= dy / camS; tX -= dx / camS; tY -= dy / camS; whole = false; }  // a zoom under way goes on around its own point
+    void KeepFit(D2D1_RECT_F v) { if (!fitted || (whole && (v.left != fitVp.left || v.top != fitVp.top || v.right != fitVp.right || v.bottom != fitVp.bottom))) FitAll(v, true); }
     int HitDrawn(float x, float y) const;
     bool WorldOf(const Model& m, uint32_t node, double& x, double& y, double& r);
     const std::vector<PackItem>& Pack(const Model& m, uint32_t node);
@@ -58,6 +62,7 @@ public:
 private:
     void Walk(const Model& m, uint32_t node, double wx, double wy, double wr, int depth, D2D1_RECT_F vp, uint32_t hover, uint32_t sel);
     int budget = 0;
+    double until = 0;  // folders are packed up to this time, the rest in the next frame
 };
 uint32_t DepthColor(int depth);
 

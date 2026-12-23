@@ -1,4 +1,5 @@
 #include "gfx.h"
+#include "fractal_hlsl.h"
 #include <d3dcompiler.h>
 #include <d3d11_1.h>
 #include <wincodec.h>
@@ -48,7 +49,7 @@ VC vsCirc(uint vid : SV_VertexID, uint iid : SV_InstanceID) {
     return o;
 }
 float4 psCirc(VC i) : SV_Target {
-    float2 d2 = i.p - i.c.xy;
+    float2 d2 = i.pos.xy - i.c.xy;
     float d = length(d2);
     float r = i.c.z;
     float edge = r - d;
@@ -354,12 +355,12 @@ float4 psTri(VT i) : SV_Target {
 }
 )";
 
-bool Gfx::Init(HWND h) {
+bool Gfx::Init(HWND h, bool software) {
     hwnd = h;
     UINT flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT;
     D3D_FEATURE_LEVEL fl[] = {D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0};
     HRESULT hr = D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, flags, fl, 2, D3D11_SDK_VERSION, &dev, nullptr, &ctx);
-    if (FAILED(hr)) hr = D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, flags, fl, 2, D3D11_SDK_VERSION, &dev, nullptr, &ctx);
+    if (FAILED(hr) && software) hr = D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, flags, fl, 2, D3D11_SDK_VERSION, &dev, nullptr, &ctx);
     if (FAILED(hr)) return false;
     ComPtr<IDXGIDevice> dxd; dev.As(&dxd);
     ComPtr<IDXGIAdapter> ad; dxd->GetAdapter(&ad);
@@ -445,6 +446,14 @@ bool Gfx::Init(HWND h) {
     DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory), (IUnknown**)dwf.GetAddressOf());
     d2dc->CreateSolidColorBrush(D2D1::ColorF(1, 1, 1, 1), &brush);
     return CreateTargets();
+}
+
+// Lets go of the window, so that a new device can take it.
+void Gfx::Drop() {
+    if (d2dc) d2dc->SetTarget(nullptr);
+    d2target.Reset(); rtv.Reset(); brush.Reset(); d2dc.Reset(); d2dev.Reset();
+    swap.Reset();
+    if (ctx) { ctx->ClearState(); ctx->Flush(); }
 }
 
 bool Gfx::CreateTargets() {
@@ -765,22 +774,175 @@ void Gfx::DrawCity(D2D1_RECT_F vp, const float* viewProj, const float* eye, floa
     ctx->OMSetDepthStencilState(nullptr, 0);
 }
 
+// ---- fractal: ray marched into its own target; at rest the passes are averaged into a clean picture ----
+// The compiler needs half a second for it: it works on another thread, long before the view is opened.
+void Gfx::WarmFractal() {
+    if (fracCode.valid()) return;
+    fracCode = std::async(std::launch::async, [] {
+        std::array<ComPtr<ID3DBlob>, 4> out;
+        const char* entry[4] = {"vsFull", "psFractal", "psCopy", "psStar"}; const char* target[4] = {"vs_5_0", "ps_5_0", "ps_5_0", "ps_5_0"};
+        for (int i = 0; i < 4; i++) {
+            ComPtr<ID3DBlob> err;
+            const HRESULT r = D3DCompile(kFractalHlsl, strlen(kFractalHlsl), "fractal.hlsl", nullptr, nullptr, entry[i], target[i], i == 3 ? D3DCOMPILE_OPTIMIZATION_LEVEL1 : D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &out[i], &err);
+            if (FAILED(r)) { out[i].Reset(); if (err) { OutputDebugStringA((const char*)err->GetBufferPointer()); fprintf(stderr, "%s", (const char*)err->GetBufferPointer()); } }
+        }
+        return out;
+    }).share();
+}
+
+bool Gfx::InitFractal() {
+    if (psCopy) return true;
+    if (fracFailed) return false;
+    fracFailed = true;
+    const double t0 = NowSec();
+    WarmFractal();
+    const std::array<ComPtr<ID3DBlob>, 4> code = fracCode.get();
+    const auto &a = code[0], &b = code[1], &c = code[2];
+    if (!a || !b || !c) return false;
+    if (code[3]) dev->CreatePixelShader(code[3]->GetBufferPointer(), code[3]->GetBufferSize(), nullptr, &psStar);
+    dev->CreateVertexShader(a->GetBufferPointer(), a->GetBufferSize(), nullptr, &vsFull);
+    dev->CreatePixelShader(b->GetBufferPointer(), b->GetBufferSize(), nullptr, &psFractal);
+    D3D11_BUFFER_DESC bd{}; bd.ByteWidth = sizeof(FracView) + 32; bd.Usage = D3D11_USAGE_DYNAMIC; bd.BindFlags = D3D11_BIND_CONSTANT_BUFFER; bd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+    if (FAILED(dev->CreateBuffer(&bd, nullptr, &cbFrac))) return false;
+    D3D11_BLEND_DESC bl{};
+    auto& r = bl.RenderTarget[0];
+    r.BlendEnable = TRUE; r.SrcBlend = r.SrcBlendAlpha = D3D11_BLEND_BLEND_FACTOR; r.DestBlend = r.DestBlendAlpha = D3D11_BLEND_INV_BLEND_FACTOR;
+    r.BlendOp = r.BlendOpAlpha = D3D11_BLEND_OP_ADD; r.RenderTargetWriteMask = 15;
+    dev->CreateBlendState(&bl, &blendMean);
+    D3D11_SAMPLER_DESC sd{}; sd.Filter = D3D11_FILTER_ANISOTROPIC; sd.MaxAnisotropy = 8; sd.MaxLOD = D3D11_FLOAT32_MAX;
+    sd.AddressU = D3D11_TEXTURE_ADDRESS_WRAP; sd.AddressV = sd.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
+    dev->CreateSamplerState(&sd, &smpMap);
+    sd.Filter = D3D11_FILTER_MIN_MAG_LINEAR_MIP_POINT; sd.AddressU = D3D11_TEXTURE_ADDRESS_CLAMP; sd.MaxAnisotropy = 1;
+    dev->CreateSamplerState(&sd, &smpLin);
+    dev->CreatePixelShader(c->GetBufferPointer(), c->GetBufferSize(), nullptr, &psCopy);
+    fracFailed = !psCopy || !psFractal || !vsFull || !blendMean || !smpMap || !smpLin;
+    if (fracFailed) psCopy.Reset();
+    fracCompileMs = (NowSec() - t0) * 1000;
+    return !fracFailed;
+}
+
+void Gfx::SetFractalNear(const FracTile* t, size_t n, const uint32_t* ids, int w, int h) {
+    fracFresh = true;
+    if (!n) return;
+    Upload(nearBuf, nearSrv, nearCap, t, n * sizeof(FracTile), sizeof(FracTile));
+    if (!nearTex) {
+        D3D11_TEXTURE2D_DESC td{}; td.Width = w; td.Height = h; td.MipLevels = 1; td.ArraySize = 1; td.SampleDesc.Count = 1;
+        td.Format = DXGI_FORMAT_R32_UINT; td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+        if (FAILED(dev->CreateTexture2D(&td, nullptr, &nearTex)) || FAILED(dev->CreateShaderResourceView(nearTex.Get(), nullptr, &nearIds))) { nearTex.Reset(); return; }
+    }
+    ctx->UpdateSubresource(nearTex.Get(), 0, nullptr, ids, w * 4, 0);
+}
+
+void Gfx::SetFractal(const FracTile* t, size_t n, const uint32_t* ids, const uint32_t* colors, int w, int h) {
+    fracIds.Reset(); fracFar.Reset(); fracFresh = true;
+    if (!n) return;
+    Upload(fracBuf, fracSrv, fracCap, t, n * sizeof(FracTile), sizeof(FracTile));
+    D3D11_TEXTURE2D_DESC td{}; td.Width = w; td.Height = h; td.MipLevels = 1; td.ArraySize = 1; td.SampleDesc.Count = 1;
+    td.Format = DXGI_FORMAT_R32_UINT; td.Usage = D3D11_USAGE_IMMUTABLE; td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+    D3D11_SUBRESOURCE_DATA sd{ids, (UINT)w * 4, 0};
+    ComPtr<ID3D11Texture2D> tx;
+    if (SUCCEEDED(dev->CreateTexture2D(&td, &sd, &tx))) dev->CreateShaderResourceView(tx.Get(), nullptr, &fracIds);
+    td.Format = DXGI_FORMAT_B8G8R8A8_UNORM; td.Usage = D3D11_USAGE_DEFAULT; td.MipLevels = 0;
+    td.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET; td.MiscFlags = D3D11_RESOURCE_MISC_GENERATE_MIPS;
+    tx.Reset();
+    if (SUCCEEDED(dev->CreateTexture2D(&td, nullptr, &tx)) && SUCCEEDED(dev->CreateShaderResourceView(tx.Get(), nullptr, &fracFar))) {
+        ctx->UpdateSubresource(tx.Get(), 0, nullptr, colors, w * 4, 0);
+        ctx->GenerateMips(fracFar.Get());
+    }
+}
+
+bool Gfx::DrawFractal(D2D1_RECT_F clip, const FracView& v, uint32_t bg) {
+    const UINT w = (UINT)std::max(1.f, clip.right - clip.left), h = (UINT)std::max(1.f, clip.bottom - clip.top);
+    if (!InitFractal() || !fracIds || !fracFar || !fracSrv || (v.shape[0] > 8 && !psStar)) return false;
+    if (!fracAcc || fracW != w || fracH != h) {
+        fracAcc.Reset(); fracRtv.Reset(); fracAccSrv.Reset(); fracW = w; fracH = h; fracFresh = true;
+        D3D11_TEXTURE2D_DESC td{}; td.Width = w; td.Height = h; td.MipLevels = 1; td.ArraySize = 1; td.SampleDesc.Count = 1;
+        td.Format = DXGI_FORMAT_R16G16B16A16_FLOAT; td.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+        if (FAILED(dev->CreateTexture2D(&td, nullptr, &fracAcc)) || FAILED(dev->CreateRenderTargetView(fracAcc.Get(), nullptr, &fracRtv)) || FAILED(dev->CreateShaderResourceView(fracAcc.Get(), nullptr, &fracAccSrv))) { fracAcc.Reset(); return false; }
+    }
+    const int PASSES = 24, SOFT = 14;
+    const bool moved = memcmp(&v, &fracLast, offsetof(FracView, hover)) != 0 || v.iterations != fracLast.iterations || v.star != fracLast.star;
+    const bool marked = memcmp(&v, &fracLast, sizeof(v)) != 0;
+    fracLast = v;
+    float scale = 1, weight = 1;
+    if (moved) {
+        // a slow GPU draws fewer pixels while things move, and all of them once they stop
+        if (fracPass < 0 && gpuMs > 0.1) fracScale = std::clamp(fracScale * std::clamp((float)std::sqrt(11.0 / gpuMs), 0.85f, 1.05f), 0.35f, 1.f);
+        scale = fracScale; fracPass = -1; fracSoft = 0; fracFresh = false;
+    } else if (fracFresh || fracPass < 0) { fracPass = 1; fracSoft = 0; fracFresh = false; }
+    else {
+        if (marked) { fracSoft = SOFT; fracPass = std::min(fracPass, 6); }  // only the marks changed: they fade in over the clean picture
+        if (fracSoft > 0) { weight = 0.25f; fracSoft--; }
+        else if (fracPass < PASSES) weight = 1.f / ++fracPass;
+        else weight = 0;
+    }
+    if (!moved && fracScale < 0.55f) scale = fracScale * 1.6f;  // a slow GPU: the clean picture is lighter too
+    const UINT rw = std::max(1u, (UINT)(w * scale)), rh = std::max(1u, (UINT)(h * scale));
+    struct { FracView v; float size[4], bg[4]; } c{v, {(float)rw, (float)rh, 0, 0}, {((bg >> 16) & 255) / 255.f, ((bg >> 8) & 255) / 255.f, (bg & 255) / 255.f, 1}};
+    c.v.moving = moved;
+    auto halton = [](int i, int b) { float f = 1, r = 0; for (; i > 0; i /= b) { f /= b; r += f * (i % b); } return r; };
+    if (!moved) { const int i = fracSoft + std::max(0, fracPass); c.size[2] = halton(i, 2) - 0.5f; c.size[3] = halton(i, 3) - 0.5f; }
+    auto constants = [&] {
+        D3D11_MAPPED_SUBRESOURCE m;
+        if (SUCCEEDED(ctx->Map(cbFrac.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &m))) { memcpy(m.pData, &c, sizeof(c)); ctx->Unmap(cbFrac.Get(), 0); }
+    };
+    ID3D11ShaderResourceView* none[4] = {};
+    ID3D11SamplerState* ss[2] = {smpMap.Get(), smpLin.Get()};
+    ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    ctx->IASetInputLayout(nullptr);
+    ctx->VSSetShader(vsFull.Get(), nullptr, 0);
+    ctx->PSSetConstantBuffers(0, 1, cbFrac.GetAddressOf());
+    ctx->PSSetSamplers(0, 2, ss);
+    ctx->RSSetState(rsScissor.Get());
+    if (weight > 0) {
+        constants();
+        ctx->PSSetShaderResources(0, 4, none);
+        ctx->OMSetRenderTargets(1, fracRtv.GetAddressOf(), nullptr);
+        const float f[4] = {weight, weight, weight, weight};
+        ctx->OMSetBlendState(blendMean.Get(), f, 0xFFFFFFFF);
+        D3D11_VIEWPORT vp{0, 0, (float)rw, (float)rh, 0, 1}; D3D11_RECT sc{0, 0, (LONG)rw, (LONG)rh};
+        ctx->RSSetViewports(1, &vp); ctx->RSSetScissorRects(1, &sc);
+        ID3D11ShaderResourceView* in[3] = {fracIds.Get(), fracSrv.Get(), fracFar.Get()};
+        ctx->PSSetShaderResources(0, 3, in);
+        ID3D11ShaderResourceView* closeUp[2] = {nearSrv.Get(), nearIds.Get()};
+        ctx->PSSetShaderResources(4, 2, closeUp);
+        ctx->PSSetShader(v.shape[0] > 8 ? psStar.Get() : psFractal.Get(), nullptr, 0);
+        ctx->Draw(3, 0);
+    }
+    // onto the window
+    c.size[0] = (float)(LONG)clip.left; c.size[1] = (float)(LONG)clip.top; c.size[2] = 1.f / w; c.size[3] = 1.f / h;
+    c.v.hover[0] = (float)rw / w; c.v.hover[1] = (float)rh / h;
+    constants();
+    ctx->OMSetRenderTargets(1, rtv.GetAddressOf(), nullptr);
+    ctx->OMSetBlendState(nullptr, nullptr, 0xFFFFFFFF);
+    D3D11_VIEWPORT vp{0, 0, (float)width, (float)height, 0, 1}; D3D11_RECT sc{(LONG)clip.left, (LONG)clip.top, (LONG)clip.right, (LONG)clip.bottom};
+    ctx->RSSetViewports(1, &vp); ctx->RSSetScissorRects(1, &sc);
+    ctx->PSSetShaderResources(0, 3, none);
+    ctx->PSSetShaderResources(3, 1, fracAccSrv.GetAddressOf());
+    ctx->PSSetShader(psCopy.Get(), nullptr, 0);
+    ctx->Draw(3, 0);
+    ctx->PSSetShaderResources(0, 4, none);
+    return moved || fracSoft > 0 || fracPass < PASSES;
+}
+
 void Gfx::BeginUI() {
     ID3D11ShaderResourceView* nul[8] = {};
     ctx->VSSetShaderResources(0, 8, nul);
     d2dc->BeginDraw();
     d2dc->SetTransform(D2D1::Matrix3x2F::Identity());
-    d2dc->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_CLEARTYPE);
+    d2dc->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
     uiOpen = true;
 }
 
 void Gfx::EndUIOnly() {
-    if (uiOpen) { d2dc->EndDraw(); uiOpen = false; }
+    if (uiOpen) { if (d2dc->EndDraw() == D2DERR_RECREATE_TARGET) lost = true; uiOpen = false; }
 }
 
 void Gfx::EndFrame(bool vsync) {
     EndUIOnly();
-    swap->Present(vsync ? 1 : 0, 0);
+    const HRESULT hr = swap->Present(vsync ? 1 : 0, 0);
+    if (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET) lost = true;
+    occluded = hr == DXGI_STATUS_OCCLUDED;
 }
 
 bool Gfx::ReadPixels(std::vector<uint8_t>& out) {

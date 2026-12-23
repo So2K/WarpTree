@@ -120,8 +120,8 @@ const LTree::Layout* LTree::Get(const Model& m, uint32_t node, bool must) {
     int dirs = 0;
     for (uint32_t j = 0; j < n.count; j++) {
         uint32_t c = k[j];
-        if (!m.Live(c) || !m.n[c].alloc) continue;
-        double a = (double)m.n[c].alloc;
+        if (!m.Live(c) || !m.Share(c)) continue;
+        double a = (double)m.Share(c);
         if (m.n[c].flags & NF_DIR) {
             if (dirs < 160 && a * 20000 >= (double)n.alloc) { parts.push_back({std::pow(a, 0.36), a, 0, c, {}}); dirs++; }
             else dirRest += a;
@@ -155,7 +155,7 @@ const LTree::Layout* LTree::Get(const Model& m, uint32_t node, bool must) {
         std::stable_sort(g.sub.begin(), g.sub.end(), bigger);
         parts.insert(std::upper_bound(parts.begin(), parts.end(), g, bigger), std::move(g));
     }
-    if (!parts.empty()) Place(L, parts, 0, 0, 1, 0, node, (double)std::max<uint64_t>(1, n.alloc));
+    if (!parts.empty()) Place(L, parts, 0, 0, 1, 0, node, (double)std::max<uint64_t>(1, +n.alloc));
     return &cache.emplace(node, std::move(L)).first->second;
 }
 
@@ -321,7 +321,7 @@ void LTree::Walk(const Model& m, uint32_t node, double wx, double wy, double wr,
         }
     }
     if (sr > 46 * S && depth > 0) labels.push_back({node, (float)X(PX(0, 0.86)), (float)Y(PY(0, 0.86)), (float)sr, true, true});
-    for (auto& k : L->crowns) Walk(m, k.node, PX(k.x, k.y), PY(k.x, k.y), wr * k.r, rot + k.rot, std::min(width, std::clamp(thick((double)m.n[k.node].alloc), k.r * wr * 0.012, k.r * wr * 0.15)), depth + 1);
+    for (auto& k : L->crowns) Walk(m, k.node, PX(k.x, k.y), PY(k.x, k.y), wr * k.r, rot + k.rot, std::min(width, std::clamp(thick((double)m.Share(k.node)), k.r * wr * 0.012, k.r * wr * 0.15)), depth + 1);
 }
 
 void LTree::Frame(const Model& m, D2D1_RECT_F v, uint32_t hov, uint32_t se, float scale, double) {

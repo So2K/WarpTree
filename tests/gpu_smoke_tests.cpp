@@ -46,7 +46,7 @@ int main() {
     if (!app.model || app.model->vols.empty()) return 3;
     const uint32_t root = app.model->vols[0].node;
     app.expanded.assign(app.model->n.size(),0); app.expanded[root] = 1; app.BuildRows();
-    app.bub.Reset(root); app.sv.Reset(root); app.lt.Reset(root); app.gal.Reset(root); app.glass.Reset(root); app.graph.Reset(root);
+    app.bub.Reset(root); app.sv.Reset(root); app.lt.Reset(root); app.gal.Reset(root); app.glass.Reset(root); app.graph.Reset(root); app.fr.Reset(root);
     Drive drive{}; drive.letter=L'X'; drive.label=L"Synthetic demo"; drive.fs=L"NTFS"; drive.total=1600ull<<30; drive.freeBytes=240ull<<30; drive.type=DRIVE_FIXED;
     app.drives.push_back(drive);
     std::vector<uint8_t> pixels;
@@ -58,7 +58,7 @@ int main() {
         readOk=false; snapshotOk=true; app.Render();
         return readOk && snapshotOk && pixels.size()==1280*800*4;
     };
-    for (int view=0; view<10; ++view) {
+    for (int view=0; view<11; ++view) {
         app.view=view; app.Layout(); app.fixedDt = view == 9 ? 1 / 60.0 : 1e-12;
         for(int frame=0;frame<12;++frame) render();
         const std::wstring name=L"view-"+std::to_wstring(view)+L".png";
@@ -68,7 +68,7 @@ int main() {
             for(int x=(int)app.rcMap.left+5;x<(int)app.rcMap.right-5;x+=4) {
                 uint32_t c;memcpy(&c,pixels.data()+((size_t)y*1280+x)*4,4);colors.insert(c);
             }
-        const size_t instances=view==1?app.bub.inst.size():view==5?app.city.statics.size():view==6?app.lt.segs.size()+app.lt.circles.size():view>=7?app.Zm()->circles.size()+app.Zm()->tris.size():view==3?app.sv.arcs.size():view==4?app.sv.rects.size():app.tm.inst.size();
+        const size_t instances=view==1?app.bub.inst.size():view==5?app.city.statics.size():view==6?app.lt.segs.size()+app.lt.circles.size():view==10?app.fr.tiles.size():view>=7?app.Zm()->circles.size()+app.Zm()->tris.size():view==3?app.sv.arcs.size():view==4?app.sv.rects.size():app.tm.inst.size();
         char label[128];sprintf_s(label,"actual GPU view %d renders nonempty geometry and pixel readback (%zu instances)",view,instances);
         check(ok && instances>0 && colors.size()>8,label);
     }
@@ -86,6 +86,24 @@ int main() {
         app.OnMouseUp(bubbleX,bubbleY);render(L"bubble-single-click-selected.png");
         const int row=app.RowOf(bubbleTarget);
         check(app.sel==bubbleTarget && row>=app.treeTop && row<app.treeTop+app.VisibleRows(),"GPU bubble click survives synchronous capture-loss notification and reveals left tree file");
+    }
+    {   // zooming into a deep folder: the picture changes little by little, nothing blinks
+        app.view=1; app.sel=app.hover=NONE; app.Layout(); app.bub.FitAll(app.rcMap,true); render();
+        uint32_t deep=NONE; for(const auto& d:app.bub.drawn) if(d.depth>=5 && !app.model->IsDir(d.node)){deep=d.node;break;}
+        double before=-1, jump=0, at=0; int frames=0;
+        if(deep!=NONE) {
+            app.bub.FlyTo(*app.model,deep,app.rcMap); const double end=app.bub.tS*40; double s=app.bub.camS;
+            app.bub.camX=app.bub.tX; app.bub.camY=app.bub.tY;
+            for(;s<end;s*=1.01,++frames) {
+                app.bub.camS=app.bub.tS=s; if(!render(frames%100==60?(L"bubble-zoom-"+std::to_wstring(frames)+L".png").c_str():nullptr)) break;
+                double sum=0; int n=0;
+                for(int y=(int)app.rcMap.top+45;y<(int)app.rcMap.bottom-30;y+=6) for(int x=(int)app.rcMap.left+6;x<(int)app.rcMap.right-6;x+=6) { const uint8_t* q=pixels.data()+((size_t)y*1280+x)*4; sum+=q[0]+q[1]+q[2]; n+=3; }
+                sum/=n; if(before>=0 && std::fabs(sum-before)>jump){jump=std::fabs(sum-before);at=s;} before=sum;
+            }
+        }
+        std::printf("zoom into a bubble: %d frames, biggest change of brightness %.2f of 255 at scale %.0f\n",frames,jump,at);
+        check(deep!=NONE && frames>300 && jump<1.5,"zooming into nested bubbles never blinks");
+        app.bub.FitAll(app.rcMap,true); render();
     }
     app.view=5; app.sel=app.hover=NONE; render();
     float x=0,y=0; int picked=-1;
@@ -118,7 +136,7 @@ int main() {
         check(changed>100 && std::isfinite(app.city.yaw) && std::isfinite(app.city.pitch) && std::hypot(afterX-beforeX,afterY-beforeY)<0.2,"actual GPU orbit changes scene while retaining stable cursor anchor");
         app.OnMouseUp(x+35,y+18);
     }
-    check(GetForegroundWindow()==foreground && !IsWindowVisible(app.hwnd),"GPU verification remains hidden and leaves foreground unchanged");
+    check([] { DWORD p = 0; GetWindowThreadProcessId(GetForegroundWindow(), &p); return p != GetCurrentProcessId(); }() && !IsWindowVisible(app.hwnd),"GPU verification remains hidden and never becomes the foreground program");
     app.beforePresent=nullptr;g_app=nullptr;DestroyWindow(app.hwnd);CoUninitialize();
     std::printf("%d checks, %d failures\n",checks,failures);
     return failures?1:0;

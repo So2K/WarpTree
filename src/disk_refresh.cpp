@@ -16,6 +16,7 @@ struct Watcher {
     HANDLE stop = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     std::atomic<bool> dead{false};
     ~Watcher() { if (stop) CloseHandle(stop); }
+    std::atomic<bool> worked{false}; bool again = false;
 };
 }
 
@@ -43,13 +44,22 @@ std::wstring NormalizeRoot(std::wstring root) {
 bool SameRoot(const std::wstring& a, const std::wstring& b) { return _wcsicmp(a.c_str(), b.c_str()) == 0; }
 
 std::wstring Long(const std::wstring& path) {
-    return path.size() < MAX_PATH - 12 || path[0] == L'\\' ? path : L"\\\\?\\" + path;
+    if (path.size() < MAX_PATH - 12 || path.rfind(L"\\\\?\\", 0) == 0) return path;
+    return path.rfind(L"\\\\", 0) == 0 ? L"\\\\?\\UNC\\" + path.substr(2) : L"\\\\?\\" + path;
 }
 
 bool Missing(const std::wstring& path) {
     if (GetFileAttributesW(Long(path).c_str()) != INVALID_FILE_ATTRIBUTES) return false;
     const DWORD error = GetLastError();
     return error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND;
+}
+
+// "C:\\" of a path, "\\\\server\\share" of a network one
+std::wstring DriveOf(const std::wstring& path) {
+    if (path[0] != L'\\') return path.substr(0, 3);
+    size_t end = path.find(L'\\', 2);
+    if (end != std::wstring::npos) end = path.find(L'\\', end + 1);
+    return path.substr(0, end);
 }
 
 bool Within(const std::wstring& path, const std::wstring& root) {
@@ -127,9 +137,11 @@ void Notifications(const std::shared_ptr<DiskRefreshState>& state, const std::ws
 }
 
 // Everything inside a folder that appeared with its contents (moved or restored: the system reports only the folder).
-void Contents(const std::wstring& folder, std::vector<DiskChange>& out) {
+bool Contents(const std::wstring& folder, std::vector<DiskChange>& out) {
     VolScan scan;
-    if (!ScanWalk(folder, scan, nullptr, 2)) return;
+    std::atomic<uint64_t> seen{0};
+    constexpr size_t most = 200000;  // beyond that it is cheaper to read the drive again than to tell about every file
+    if (!ScanWalk(folder, scan, &seen, 2, nullptr, most)) return seen == 0 || Missing(folder);  // closed to us or gone again; otherwise too much for one go
     std::vector<std::vector<uint32_t>> kids(scan.nodes.size());
     for (uint32_t i = 0; i < scan.nodes.size(); ++i) if (i != scan.rootIdx && scan.nodes[i].parent < scan.nodes.size()) kids[scan.nodes[i].parent].push_back(i);
     std::vector<std::pair<uint32_t, std::wstring>> stack{{scan.rootIdx, folder}};
@@ -145,6 +157,7 @@ void Contents(const std::wstring& folder, std::vector<DiskChange>& out) {
             out.push_back(std::move(c));
         }
     }
+    return true;
 }
 
 // Junctions and symlinks lead elsewhere; cloud folders (OneDrive) are reparse points too but hold their own files.
@@ -166,6 +179,7 @@ void Resolver(const std::shared_ptr<DiskRefreshState>& state) {
         std::vector<DiskChange> changes;
         std::wstring gone, walked;  // the last vanished folder and the last one listed whole cover what is below them
         size_t step = 0;
+        try {
         for (auto& [path, inside] : touched) {
             if ((++step & 63) == 0 && WaitForSingleObject(state->stop, 0) == WAIT_OBJECT_0) return;
             if (!gone.empty() && Within(path, gone)) continue;
@@ -176,7 +190,13 @@ void Resolver(const std::shared_ptr<DiskRefreshState>& state) {
             if (!c.exists) gone = path;
             c.listed = walk;
             changes.push_back(std::move(c));
-            if (walk) { Contents(path, changes); walked = path; }
+            if (walk) { if (!Contents(path, changes)) Rescan(state, path); walked = path; }
+        }
+        } catch (const std::bad_alloc&) {  // out of memory: what changed is lost, so the drives are read again
+            std::vector<DiskChange>().swap(changes);
+            std::wstring last;
+            for (auto& [path, inside] : touched) if (last.empty() || !Within(path, last)) Rescan(state, last = DriveOf(path));
+            continue;
         }
         if (changes.empty()) continue;
         {
@@ -211,10 +231,13 @@ void Watch(const std::shared_ptr<DiskRefreshState>& state, const std::shared_ptr
                                         nullptr, &overlapped, nullptr);
         if (!ok && GetLastError() == ERROR_INVALID_PARAMETER && bytes.size() * sizeof(DWORD) > 64 * 1024) { bytes.resize(64 * 1024 / sizeof(DWORD)); continue; }
         if (!ok && GetLastError() != ERROR_IO_PENDING) break;
+        watcher->worked = true;
+        if (watcher->again) try { watcher->again = false; Rescan(state, root); } catch (...) { watcher->again = true; }  // the read below is under way: no leaving now
+        auto gone = [&] { try { return Missing(root); } catch (...) { return false; } };  // no leaving while the system may write into the buffer
         DWORD wait;
         do {
             wait = WaitForMultipleObjects(3, waits, FALSE, 3000);
-        } while (wait == WAIT_TIMEOUT && !Missing(root));
+        } while (wait == WAIT_TIMEOUT && !gone());
         if (wait != WAIT_OBJECT_0 + 2) {
             CancelIoEx(directory, &overlapped);
             DWORD ignored = 0;
@@ -306,13 +329,18 @@ bool DiskRefresh::Start(HWND notify, UINT message, const std::vector<std::wstrin
             if (!next->stop || !next->wake || !next->dirty) return false;
             next->spaceRoots = std::move(spaces);
             state = next;
-            std::thread(SpaceWorker, next).detach();
-            std::thread(Resolver, next).detach();
+            // out of memory in one of them is no reason to end the program: it starts over a little later
+            auto keep = [next](void (*work)(const std::shared_ptr<DiskRefreshState>&)) {
+                std::thread([next, work] { for (;;) { try { work(next); return; } catch (...) { if (WaitForSingleObject(next->stop, 1000) == WAIT_OBJECT_0) return; } } }).detach();
+            };
+            keep(SpaceWorker); keep(Resolver);
         } else {
             { std::lock_guard<std::mutex> lock(state->mutex); state->spaceRoots = std::move(spaces); }
             RequestSpace();
         }
         // Watchers that stay wanted keep running, so a changed set of roots never opens a gap.
+        std::vector<std::wstring> broken;  // these did work: what happened meanwhile is unknown, so they are read again
+        for (auto& w : state->watchers) if (w->dead && w->worked) broken.push_back(w->root);
         std::erase_if(state->watchers, [&](const auto& w) {
             const bool keep = !w->dead && std::any_of(watches.begin(), watches.end(), [&](const auto& r) { return SameRoot(r, w->root); });
             if (!keep) SetEvent(w->stop);
@@ -322,9 +350,11 @@ bool DiskRefresh::Start(HWND notify, UINT message, const std::vector<std::wstrin
             if (std::any_of(state->watchers.begin(), state->watchers.end(), [&](const auto& w) { return SameRoot(root, w->root); })) continue;
             auto w = std::make_shared<Watcher>();
             w->root = root;
+            w->again = std::any_of(broken.begin(), broken.end(), [&](const auto& r) { return SameRoot(r, root); });
+            if (w->again) w->worked = true;
             if (!w->stop) return false;
             state->watchers.push_back(w);
-            std::thread(Watch, state, w).detach();
+            std::thread([s = state, w] { try { Watch(s, w); } catch (...) {} }).detach();  // a dead watcher is started again
         }
     } catch (...) { Stop(); return false; }
     return true;
@@ -332,9 +362,12 @@ bool DiskRefresh::Start(HWND notify, UINT message, const std::vector<std::wstrin
 
 void DiskRefresh::Touch(const std::wstring& path, bool withContents) {
     if (!state) return;
-    { std::lock_guard<std::mutex> lock(state->mutex); if (state->touched.size() < MaxTouched) state->touched[path] |= withContents; }
-    SetEvent(state->dirty);
+    bool full;
+    { std::lock_guard<std::mutex> lock(state->mutex); full = state->touched.size() >= MaxTouched; if (!full) state->touched[path] |= withContents; }
+    if (full) Rescan(state, path); else SetEvent(state->dirty);
 }
+
+bool DiskRefresh::AnyDead() const { return state && std::any_of(state->watchers.begin(), state->watchers.end(), [](const auto& w) { return w->dead && w->worked; }); }
 
 void DiskRefresh::RequestSpace() { if (state) SetEvent(state->wake); }
 

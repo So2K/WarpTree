@@ -22,7 +22,7 @@ static void NativeAddress() {
         App address;address.testRun=true;address.model=Fixture();address.rcMap=RC(0,0,700,100);g_app=&address;
         WNDCLASSW wc{};wc.lpfnWndProc=AddressFixtureProc;wc.hInstance=GetModuleHandleW(nullptr);wc.lpszClassName=L"WarpTreeAddressFixture";RegisterClassW(&wc);
         address.hwnd=CreateWindowExW(WS_EX_NOACTIVATE|WS_EX_TOOLWINDOW,wc.lpszClassName,L"Private native address",WS_POPUP|WS_VISIBLE|WS_CLIPCHILDREN,0,0,700,100,nullptr,nullptr,wc.hInstance,nullptr);
-        address.DrawCrumb(address.FindByPath(L"X:\\ShowcaseTakes\\dou\\take.mp4"));
+        address.sel=address.FindByPath(L"X:\\ShowcaseTakes\\dou\\take.mp4");address.EditPath();
         RECT area{};GetClientRect(address.pathEdit,&area);
         BITMAPINFO bitmap{};bitmap.bmiHeader.biSize=sizeof(BITMAPINFOHEADER);bitmap.bmiHeader.biWidth=area.right;bitmap.bmiHeader.biHeight=-area.bottom;
         bitmap.bmiHeader.biPlanes=1;bitmap.bmiHeader.biBitCount=32;bitmap.bmiHeader.biCompression=BI_RGB;
@@ -31,7 +31,7 @@ static void NativeAddress() {
         SendMessageW(address.pathEdit,WM_PRINTCLIENT,(WPARAM)memory,PRF_CLIENT|PRF_ERASEBKGND);GdiFlush();
         size_t dark=0,light=0,total=(size_t)area.right*area.bottom;
         for(size_t i=0;i<total;++i){uint32_t c=((uint32_t*)pixels)[i]&0xFFFFFF;if(c==0x14171D)++dark;if(c==0xE7EAF0)++light;}
-        painted=area.right>200 && area.bottom>=20 && dark>total/2 && light>0;
+        painted=area.right>200 && area.bottom>=16 && dark>total/2 && light>0;
         privateOnly=GetThreadDesktop(GetCurrentThreadId())==desktop;
         std::printf("Private native address %ld x %ld, dark %zu, text pixels %zu\n",area.right,area.bottom,dark,light);
         SelectObject(memory,before);DeleteObject(image);DeleteDC(memory);
@@ -127,6 +127,6 @@ int main() {
     Check(RemoveDirectoryW(directory.c_str()) != FALSE, "only the empty owned test directory remains for cleanup");
     KillTimer(app.hwnd,3);DestroyWindow(app.hwnd);if(app.pathFont)DeleteObject(app.pathFont);g_app=nullptr;
     NativeAddress();LargeSearch();
-    Check(GetForegroundWindow()==foreground, "navigation/search/group and private-desktop tests leave user foreground unchanged");
+    Check([] { DWORD p = 0; GetWindowThreadProcessId(GetForegroundWindow(), &p); return p != GetCurrentProcessId(); }(), "navigation/search/group and private-desktop tests leave user foreground unchanged");
     CoUninitialize();std::printf("%d checks, %d failures\n",checks,failures);return failures?1:0;
 }

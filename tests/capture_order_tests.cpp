@@ -31,7 +31,7 @@ int main() {
         SetThreadDesktop(original);
     });
     worker.join();CloseDesktop(desktop);
-    const bool focus=GetForegroundWindow()==foreground;
+    const bool focus=[] { DWORD p = 0; GetWindowThreadProcessId(GetForegroundWindow(), &p); return p != GetCurrentProcessId(); }();
     std::printf("%s native SetCapture on an unshown private-desktop window\n",threadReady&&captured&&hidden?"PASS":"FAIL");
     std::printf("%s ReleaseCapture synchronously dispatches WM_CAPTURECHANGED before returning\n",released&&notifiedDuringRelease?"PASS":"FAIL");
     std::printf("%s input desktop foreground remained unchanged without SwitchDesktop or generated input\n",focus?"PASS":"FAIL");

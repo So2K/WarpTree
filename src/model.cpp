@@ -1,7 +1,8 @@
 #include "model.h"
+#include <intrin.h>
 #include <unordered_map>
 
-const wchar_t* g_pcName = L"Этот компьютер";  // name of the virtual root (set by the UI language)
+std::atomic<const wchar_t*> g_pcName{L"Этот компьютер"};  // name of the virtual root (set by the UI language)
 
 static bool ModelCancelled(const std::atomic<bool>* cancel) {
     return cancel && cancel->load(std::memory_order_relaxed);
@@ -61,6 +62,7 @@ uint32_t Model::Dominant(uint32_t i) const {
 
 void Model::Remove(uint32_t i, bool resort) {
     if (!Live(i) || i == 0) return;
+    WT_CHANGES_TREE;
     Node& x = n[i];
     uint64_t s = x.size, a = x.alloc;
     uint32_t f = (x.flags & NF_DIR) ? x.files : 1;
@@ -76,15 +78,15 @@ void Model::Remove(uint32_t i, bool resort) {
             for (uint32_t j = 0; j < n[c].count; j++) st.push_back(k[j]);
         } else if (n[c].ext < exts.size()) {
             auto& e = exts[n[c].ext];
-            e.size -= std::min(e.size, n[c].size);
-            e.alloc -= std::min(e.alloc, n[c].alloc);
+            e.size -= std::min(e.size, +n[c].size);
+            e.alloc -= std::min(e.alloc, +n[c].alloc);
             if (e.files) e.files--;
         }
     }
     for (uint32_t p = x.parent; p != NONE; p = n[p].parent) {
         Node& y = n[p];
-        y.size -= std::min(y.size, s);
-        y.alloc -= std::min(y.alloc, a);
+        y.size -= std::min(+y.size, +s);
+        y.alloc -= std::min(+y.alloc, +a);
         y.files -= std::min(y.files, f);
         y.folders -= std::min(y.folders, d);
         if (p == 0) break;
@@ -99,7 +101,7 @@ void Model::Reposition(uint32_t i) {
     for (uint32_t c = i, p = n[i].parent; p != NONE; c = p, p = n[p].parent) {
         uint32_t* k = kids.data() + n[p].first;
         uint32_t cnt = n[p].count;
-        uint32_t pos = 0;
+        uint32_t pos = cnt && k[cnt - 1] == c ? cnt - 1 : 0;  // a new item stands last
         while (pos < cnt && k[pos] != c) pos++;
         if (pos < cnt) {
             uint32_t q = pos;
@@ -131,6 +133,7 @@ uint32_t Model::ExtId(std::wstring_view name) {
 uint32_t Model::Add(uint32_t parent, std::wstring_view name, uint16_t flags, uint64_t size, uint64_t alloc, uint32_t mtime) {
     if (parent >= n.size() || !Live(parent) || !IsDir(parent) || name.empty() || name.size() > 65535 ||
         n.size() >= NONE - 1 || names.size() + name.size() >= NONE || kids.size() >= NONE / 2) return NONE;
+    WT_CHANGES_TREE;
     if (!built) built = (uint32_t)n.size();
     const bool dir = (flags & NF_DIR) != 0;
     const uint32_t id = (uint32_t)n.size();
@@ -165,11 +168,12 @@ uint32_t Model::Add(uint32_t parent, std::wstring_view name, uint16_t flags, uin
 
 void Model::Resize(uint32_t i, uint64_t size, uint64_t alloc, uint32_t mtime) {
     if (!Live(i) || IsDir(i)) return;
+    WT_CHANGES_TREE;
     const uint64_t s = n[i].size, a = n[i].alloc;
-    auto shift = [&](uint64_t& ts, uint64_t& ta) { ts = ts - std::min(ts, s) + size; ta = ta - std::min(ta, a) + alloc; };
-    if (n[i].ext < exts.size()) shift(exts[n[i].ext].size, exts[n[i].ext].alloc);
+    auto shift = [&](auto& x) { x.size = x.size - std::min(+x.size, +s) + size; x.alloc = x.alloc - std::min(+x.alloc, +a) + alloc; };
+    if (n[i].ext < exts.size()) shift(exts[n[i].ext]);
     for (uint32_t p = i; p != NONE; p = n[p].parent) {
-        shift(n[p].size, n[p].alloc);
+        shift(n[p]);
         n[p].mtime = std::max(n[p].mtime, mtime);
         if (p == 0) break;
     }
@@ -240,7 +244,105 @@ uint32_t ExtColor(size_t rank, const std::wstring& name) {
     return (r << 16) | (g << 8) | b;
 }
 
+// A disk lists its files in the order they were made, so the children of one folder lie all over the index and every look
+// into a folder waits for memory; on a PC short of it, for the page file, and a map of 17 million files took seconds.
+// Here each drive is put in the order it is read: first everything big enough to be seen on a map of the whole computer
+// (a few megabytes in all), then the rest; both level by level, the children of a folder side by side, the biggest first.
+// The lists of children and the names follow the same order.
+static void Tidy(Model& m, std::vector<uint32_t>& to, const std::atomic<bool>* cancel) {
+    const size_t total = m.n.size(), vols = m.vols.size(), B = 65536;
+    if (m.n[0].count != vols || m.kids.size() != total - 1) return;
+    auto end = [&](size_t v) { return v + 1 < vols ? (size_t)m.vols[v + 1].offset : total; };
+    size_t widest = 0;
+    for (size_t v = 0; v < vols; v++) widest = std::max(widest, end(v) - m.vols[v].offset);
+    std::vector<uint32_t> seq, kids; std::vector<wchar_t> names; std::unique_ptr<Node[]> part;
+    try {  // everything at once: after this nothing can fail half way
+        seq.resize(total); part.reset(new Node[widest]);
+        kids.reserve(m.kids.capacity()); kids.resize(total - 1);
+    } catch (const std::bad_alloc&) { return; }
+    Node* N = m.n.data(); const uint32_t* K = m.kids.data();
+    const uint64_t big = N[0].alloc / 2000000;
+    std::atomic<bool> whole{true};
+    ParallelFor(vols, [&](size_t v) {
+        const size_t off = m.vols[v].offset, e = end(v);
+        size_t tail = off;
+        to[tail++] = m.vols[v].node;
+        for (size_t q = off; q < tail; q++) {
+            if ((q & 4095) == 0 && ModelCancelled(cancel)) { whole = false; return; }
+            if (q + 24 < tail) _mm_prefetch((const char*)(N + to[q + 24]), _MM_HINT_T0);
+            const Node& x = N[to[q]];
+            if (tail + x.count > e) { whole = false; return; }
+            memcpy(to.data() + tail, K + x.first, x.count * 4ull); tail += x.count;
+        }
+        if (tail != e) { whole = false; return; }
+        size_t at = off;
+        for (int pass = 0; pass < 2; pass++) for (size_t q = off; q < e; q++) {
+            const uint32_t i = to[q];
+            if (i < off || i >= e) { whole = false; return; }
+            if (q + 24 < e) _mm_prefetch((const char*)(N + to[q + 24]), _MM_HINT_T0);
+            if ((N[i].alloc >= big || q == off) == (pass == 0)) seq[at++] = i;
+        }
+    });
+    if (!whole) return;
+    seq[0] = 0; to[0] = 0;
+    ParallelFor((total + B - 1) / B, [&](size_t b) { for (size_t q = std::max<size_t>(1, b * B), e = std::min(total, (b + 1) * B); q < e; q++) to[seq[q]] = (uint32_t)q; });
+    for (size_t v = 0; v < vols; v++) kids[v] = to[K[N[0].first + v]];
+    uint32_t next = (uint32_t)vols;
+    for (size_t v = 0; v < vols; v++) {
+        const size_t off = m.vols[v].offset, cnt = end(v) - off;
+        ParallelFor((cnt + B - 1) / B, [&](size_t b) {
+            for (size_t i = b * B, e = std::min(cnt, i + B); i < e; i++) { part[i] = N[seq[off + i]]; part[i].parent = i ? to[part[i].parent] : 0; }
+        });
+        std::vector<uint32_t>& first = seq;  // done with: now where the children of each item start
+        for (size_t i = 0; i < cnt; i++) { first[off + i] = next; next += part[i].count; }
+        ParallelFor((cnt + B - 1) / B, [&](size_t b) {
+            for (size_t i = b * B, e = std::min(cnt, i + B); i < e; i++) {
+                Node& x = part[i];
+                for (uint32_t j = 0; j < x.count; j++) kids[(size_t)first[off + i] + j] = to[K[x.first + j]];
+                x.first = x.count ? first[off + i] : 0;
+            }
+            const size_t i = b * B; memcpy(N + off + i, part.get() + i, (std::min(cnt, i + B) - i) * sizeof(Node));
+        });
+        m.vols[v].node = (uint32_t)off;
+    }
+    N[0].first = 0;
+    m.kids.swap(kids);
+    std::vector<uint32_t>().swap(kids); part.reset(); std::vector<uint32_t>().swap(seq);
+    // names: only those of living items, one after another
+    size_t sum = 0;
+    for (size_t i = 0; i < total; i++) { to[i] = (uint32_t)sum; sum += N[i].nameLen; }
+    if (sum > 0xFFFFFFFFull) return;
+    try { names.reserve(sum + std::max<size_t>(1u << 20, sum / 32)); names.resize(sum); } catch (const std::bad_alloc&) { return; }
+    const wchar_t* from = m.names.data();
+    ParallelFor((total + B - 1) / B, [&](size_t b) {
+        for (size_t i = b * B, e = std::min(total, i + B); i < e; i++) { memcpy(names.data() + to[i], from + N[i].nameOff, N[i].nameLen * 2ull); N[i].nameOff = to[i]; }
+    });
+    m.names.swap(names);
+}
+
+// Asks Windows to bring back, all at once, the part of the index the maps are drawn from. A window nobody used for a while
+// loses its memory to other programs, and getting it back page by page holds the window up.
+void Model::Warm() const {
+    std::vector<WIN32_MEMORY_RANGE_ENTRY> r;
+    const uint64_t big = n.empty() ? 0 : n[0].alloc / 2000000;
+    auto add = [&](const void* p, size_t bytes) { if (bytes) r.push_back({(void*)p, bytes}); };
+    for (size_t v = 0; v < vols.size(); v++) {
+        const size_t off = vols[v].offset, end = std::min<size_t>(v + 1 < vols.size() ? vols[v + 1].offset : (built ? built : n.size()), n.size());
+        size_t k = 0;
+        for (; k < 24 && off + (size_t(4096) << k) < end && n[off + (size_t(4096) << k)].alloc >= big; k++) {}
+        const size_t cnt = std::min(end - off, size_t(4096) << k);
+        if (!cnt) continue;
+        add(&n[off], cnt * sizeof(Node));
+        const Node &a = n[off], &z = n[off + cnt - 1];
+        if (z.nameOff >= a.nameOff && z.nameOff < names.size()) add(names.data() + a.nameOff, (z.nameOff - a.nameOff) * 2ull);
+        if (a.first < kids.size()) add(kids.data() + a.first, std::min(cnt * 2, kids.size() - a.first) * 4);
+    }
+    if (r.empty()) return;
+    try { std::thread([r = std::move(r)]() mutable { PrefetchVirtualMemory(GetCurrentProcess(), r.size(), r.data(), 0); }).detach(); } catch (const std::system_error&) {}  // memory given back meanwhile is simply skipped
+}
+
 std::unique_ptr<Model> BuildModel(std::vector<std::shared_ptr<VolScan>> scans, const std::atomic<bool>* cancel) {
+    const wchar_t* const pcName = g_pcName;  // once: the language may be switched meanwhile
     if (ModelCancelled(cancel)) return nullptr;
     double t0 = NowSec();
     auto m = std::make_unique<Model>();
@@ -268,7 +370,7 @@ std::unique_ptr<Model> BuildModel(std::vector<std::shared_ptr<VolScan>> scans, c
         auto& mp = maps[si];
         mp.assign(cnt, NONE);
         uint32_t base = (uint32_t)total;
-        bases[si] = base; nameBases[si] = (uint32_t)(ntot + wcslen(g_pcName));
+        bases[si] = base; nameBases[si] = (uint32_t)(ntot + wcslen(pcName));
         ParallelFor(nb, [&](size_t b) {
             if (ModelCancelled(cancel)) return;
             uint32_t k = base + live[b];
@@ -279,7 +381,6 @@ std::unique_ptr<Model> BuildModel(std::vector<std::shared_ptr<VolScan>> scans, c
         total += live[nb];
         ntot += s->names.size();
     }
-    const wchar_t* pcName = g_pcName;
     size_t pcLen = wcslen(pcName);
     m->n.reserve(total + std::max<size_t>(65536, total / 32));  // room for files that appear later
     m->n.resize(total);
@@ -368,6 +469,12 @@ std::unique_ptr<Model> BuildModel(std::vector<std::shared_ptr<VolScan>> scans, c
         }
     }
     m->liveNodes = order.size();
+    if (order.size() < total) {  // folders that only lead to each other (a damaged disk): nothing may walk up from them
+        std::vector<uint8_t> reached(total, 0);
+        for (uint32_t i : order) reached[i] = 1;
+        for (size_t i = 0; i < total; i++) if (!reached[i]) { N[i].flags = NF_DELETED; N[i].parent = NONE; N[i].count = 0; }
+        for (auto& v : m->vols) if (!reached[v.node]) v.node = 0;
+    }
     for (size_t q = order.size(); q-- > 1;) {
         if ((q & 4095) == 0 && ModelCancelled(cancel)) return nullptr;
         const Node& c = N[order[q]];
@@ -463,6 +570,9 @@ std::unique_ptr<Model> BuildModel(std::vector<std::shared_ptr<VolScan>> scans, c
             if (x.ext != NONE) x.ext = pos[remap[t][x.ext]];
         }
     });
+    if (ModelCancelled(cancel)) return nullptr;
+    std::vector<uint32_t>().swap(dirs);
+    if (order.size() == total) Tidy(*m, order, cancel);
     if (ModelCancelled(cancel)) return nullptr;
     m->buildSeconds = NowSec() - t0;
     return m;

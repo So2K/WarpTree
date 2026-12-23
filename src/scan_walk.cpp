@@ -9,8 +9,10 @@ namespace {
 struct Job { uint32_t gid; std::wstring path; };
 }
 
-bool ScanWalk(const std::wstring& rootIn, VolScan& out, std::atomic<uint64_t>* progress, unsigned threads, const std::atomic<bool>* cancel) {
-    auto cancelled = [&] { return cancel && cancel->load(std::memory_order_relaxed); };
+bool ScanWalk(const std::wstring& rootIn, VolScan& out, std::atomic<uint64_t>* progress, unsigned threads, const std::atomic<bool>* cancel, size_t limit) {
+    std::atomic<bool> stop{false}, noRoot{false};
+    std::atomic<size_t> seen{0};
+    auto cancelled = [&] { return stop.load(std::memory_order_relaxed) || (cancel && cancel->load(std::memory_order_relaxed)); };
     if (cancelled()) return false;
     double t0 = NowSec();
     if (threads == 0) threads = std::min(32u, std::max(4u, std::thread::hardware_concurrency()));
@@ -18,7 +20,13 @@ bool ScanWalk(const std::wstring& rootIn, VolScan& out, std::atomic<uint64_t>* p
     std::wstring root = rootIn;
     if (root.size() > 3 && root.back() == L'\\') root.pop_back();
 
-    struct Local { std::vector<Node> nodes; std::vector<wchar_t> names; };
+    // NTFS tells the file number too: two names of one file (hard links) take their space once.
+    bool useIds = false;
+    if (root.size() >= 3 && root[1] == L':' && GetDriveTypeW(root.substr(0, 3).c_str()) != DRIVE_REMOTE) {
+        wchar_t fs[MAX_PATH + 1] = {};
+        useIds = GetVolumeInformationW(root.substr(0, 3).c_str(), nullptr, 0, nullptr, nullptr, nullptr, fs, MAX_PATH) && wcscmp(fs, L"NTFS") == 0;
+    }
+    struct Local { std::vector<Node> nodes; std::vector<wchar_t> names; std::vector<std::pair<uint64_t, uint32_t>> ids; };
     std::vector<Local> loc(threads);
     auto gid = [](unsigned tid, size_t local) { return (uint32_t)((tid << 27) | (uint32_t)local); };
 
@@ -44,7 +52,8 @@ bool ScanWalk(const std::wstring& rootIn, VolScan& out, std::atomic<uint64_t>* p
         uint8_t* buf = (uint8_t*)VirtualAlloc(nullptr, BUF, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
         Local& L = loc[tid];
         std::vector<Job> newJobs;
-        for (;;) {
+        if (!buf) stop = true;
+        try { for (;;) {
             Job job;
             {
                 std::unique_lock<std::mutex> lk(mu);
@@ -56,23 +65,29 @@ bool ScanWalk(const std::wstring& rootIn, VolScan& out, std::atomic<uint64_t>* p
                 active++;
             }
             std::wstring lp = job.path;
-            std::wstring open = (lp.size() >= 2 && lp[0] == L'\\' && lp[1] == L'\\') ? lp : L"\\\\?\\" + lp;
+            std::wstring open = lp.rfind(L"\\\\?\\", 0) == 0 ? lp : lp.rfind(L"\\\\", 0) == 0 ? L"\\\\?\\UNC\\" + lp.substr(2) : L"\\\\?\\" + lp;
             if (open.size() == 6 && open[5] == L':') open += L'\\';  // "\\?\C:" -> "\\?\C:\"
             HANDLE h = CreateFileW(open.c_str(), FILE_LIST_DIRECTORY, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                                    nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
             uint64_t cnt = 0;
             if (h != INVALID_HANDLE_VALUE) {
-                bool first = true;
+                bool first = true, ids = useIds;
                 for (;;) {
                     if (cancelled()) break;
-                    BOOL ok = GetFileInformationByHandleEx(h, first ? FileFullDirectoryRestartInfo : FileFullDirectoryInfo, buf, BUF);
+                    BOOL ok = GetFileInformationByHandleEx(h, ids ? (first ? FileIdBothDirectoryRestartInfo : FileIdBothDirectoryInfo) : first ? FileFullDirectoryRestartInfo : FileFullDirectoryInfo, buf, BUF);
+                    if (!ok && first && ids) {  // another file system mounted into a folder
+                        const DWORD e = GetLastError();
+                        if (e == ERROR_INVALID_PARAMETER || e == ERROR_NOT_SUPPORTED || e == ERROR_INVALID_LEVEL || e == ERROR_INVALID_FUNCTION) { ids = false; continue; }
+                    }
                     first = false;
                     if (!ok) break;
                     auto* e = (FILE_FULL_DIR_INFO*)buf;
                     for (;;) {
                         if (cancelled()) break;
                         uint32_t nl = e->FileNameLength / 2;
-                        const wchar_t* nm = e->FileName;
+                        // both records begin alike; only the place of the name differs
+                        const auto* full = (const FILE_ID_BOTH_DIR_INFO*)e;
+                        const wchar_t* nm = ids ? full->FileName : e->FileName;
                         bool dot = (nl == 1 && nm[0] == L'.') || (nl == 2 && nm[0] == L'.' && nm[1] == L'.');
                         if (!dot) {
                             Node n{};
@@ -98,6 +113,7 @@ bool ScanWalk(const std::wstring& rootIn, VolScan& out, std::atomic<uint64_t>* p
                             }
                             uint32_t me = gid(tid, L.nodes.size());
                             L.nodes.push_back(n);
+                            if (ids && n.alloc && full->FileId.QuadPart) L.ids.push_back({(uint64_t)full->FileId.QuadPart, me});
                             // descend into cloud/placeholder reparse folders, never into junctions or symlinks
                             bool link = (f & NF_REPARSE) && (e->EaSize == IO_REPARSE_TAG_MOUNT_POINT || e->EaSize == IO_REPARSE_TAG_SYMLINK);
                             if ((f & NF_DIR) && !link) {
@@ -113,24 +129,28 @@ bool ScanWalk(const std::wstring& rootIn, VolScan& out, std::atomic<uint64_t>* p
                     }
                 }
                 CloseHandle(h);
-            }
+            } else if (job.gid == 0) noRoot = true;
+            if (limit && seen.fetch_add(cnt) + cnt > limit) stop = true;
             if (progress) progress->fetch_add(cnt);
+            bool last;
             {
                 std::lock_guard<std::mutex> lk(mu);
                 // depth-first-ish: newest jobs at the front keeps paths short-lived
                 if (!cancelled()) for (auto it = newJobs.rbegin(); it != newJobs.rend(); ++it) q.push_front(std::move(*it));
                 active--;
                 if (q.empty() && active == 0) done = true;
+                last = done;
             }
-            if (!newJobs.empty() || done) cv.notify_all();
+            if (!newJobs.empty() || last) cv.notify_all();
             newJobs.clear();
-        }
-        VirtualFree(buf, 0, MEM_RELEASE);
+        } } catch (...) { stop = true; }  // out of memory
+        if (buf) VirtualFree(buf, 0, MEM_RELEASE);
         ++finished;
     };
     std::vector<std::thread> ws;
-    for (unsigned t = 0; t < threads; t++) ws.emplace_back(worker, t);
-    while (finished.load() < threads) {
+    try { for (unsigned t = 0; t < threads; t++) ws.emplace_back(worker, t); } catch (...) {}  // fewer threads are fine too
+    if (ws.empty()) return false;
+    while (finished.load() < ws.size()) {
         if (cancelled()) {
             for (auto& w : ws) CancelSynchronousIo(w.native_handle());
             cv.notify_all();
@@ -138,7 +158,7 @@ bool ScanWalk(const std::wstring& rootIn, VolScan& out, std::atomic<uint64_t>* p
         Sleep(10);
     }
     for (auto& w : ws) w.join();
-    if (cancelled()) return false;
+    if (cancelled() || noRoot) return false;
 
     // Flatten thread-local arrays into one.
     std::vector<uint32_t> nodeOff(threads + 1, 0), nameOff(threads + 1, 0);
@@ -164,6 +184,16 @@ bool ScanWalk(const std::wstring& rootIn, VolScan& out, std::atomic<uint64_t>* p
         std::vector<wchar_t>().swap(L.names);
     });
     if (cancelled()) { out.nodes.clear(); out.names.clear(); return false; }
+    if (useIds) {
+        std::vector<std::vector<std::pair<uint64_t, uint32_t>>> by(64);
+        ParallelFor(by.size(), [&](size_t b) {
+            auto& v = by[b];
+            for (unsigned t = 0; t < threads; t++) for (auto& [id, me] : loc[t].ids)
+                if ((id & 63) == b) v.push_back({id, nodeOff[me >> 27] + (me & ((1u << 27) - 1))});
+            std::sort(v.begin(), v.end());
+            for (size_t i = 1; i < v.size(); i++) if (v[i].first == v[i - 1].first) out.nodes[v[i].second].alloc = 0;
+        });
+    }
     out.rootIdx = 0;
     out.mft = false;
     out.seconds = NowSec() - t0;

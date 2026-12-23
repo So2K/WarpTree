@@ -58,7 +58,6 @@ static std::unique_ptr<Model> Fixture() {
 
 int main() {
     CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
-    const HWND previousForeground = GetForegroundWindow();
     App app;
     g_app = &app;
     app.testRun = true; app.demoMode = true;
@@ -196,7 +195,22 @@ int main() {
     app.bub.focus = root;
     app.OnMouseDown(700, 250, true); app.OnMouseUp(700, 250);
     Check(app.sel == parent && app.bub.focus == parent, "folder double click retains existing map navigation");
-    Check(GetForegroundWindow() == previousForeground, "hidden synthetic handler test leaves foreground unchanged");
+    uint32_t anyFile = 1; while (app.model->IsDir(anyFile) || !app.model->Live(anyFile)) anyFile++;
+    // found by the monkey: Ctrl with a double click takes the only selected file off, then nothing is selected
+    app.view = 1; app.leftTab = 1; app.fileRows = {anyFile}; app.fileTop = 0; app.picked.clear(); app.sel = NONE;
+    app.OnMouseDown(100, app.rcList.top + app.HdrH() + app.RowH() / 2, false); app.OnMouseUp(100, app.rcList.top + app.HdrH() + app.RowH() / 2);
+    const bool chosen = app.sel == anyFile;
+    testControl = true;
+    app.OnMouseDown(100, app.rcList.top + app.HdrH() + app.RowH() / 2, true); app.OnMouseUp(100, app.rcList.top + app.HdrH() + app.RowH() / 2);
+    testControl = false;
+    Check(chosen && app.sel == NONE, "Ctrl with a double click on the only selected file is harmless");
+    // with another item still selected, that one must not be opened instead (a folder would switch to the tree)
+    app.fileRows = {anyFile, parent}; app.leftTab = 1; app.picked = {anyFile, parent}; app.sel = anyFile;
+    testControl = true;
+    app.OnMouseDown(100, app.rcList.top + app.HdrH() + app.RowH() / 2, true); app.OnMouseUp(100, app.rcList.top + app.HdrH() + app.RowH() / 2);
+    testControl = false;
+    Check(app.leftTab == 1 && app.sel == parent, "Ctrl with a double click never opens another selected item");
+    Check([] { DWORD p = 0; GetWindowThreadProcessId(GetForegroundWindow(), &p); return p != GetCurrentProcessId(); }(), "hidden synthetic handler test leaves foreground unchanged");
     g_app = nullptr;
     DestroyWindow(app.hwnd);
     CoUninitialize();

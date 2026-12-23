@@ -8,8 +8,8 @@ call "%WARP_LIVE_VS%\VC\Auxiliary\Build\vcvars64.bat" >nul || exit /b 1
 cd /d "%~dp0.."
 if not exist build\maps-tests mkdir build\maps-tests
 cl /nologo /O2 /Gy /W3 /EHsc /std:c++20 /utf-8 /MT /DUNICODE /D_UNICODE /arch:AVX2 ^
- tests\maps_tests.cpp src\gfx.cpp src\views.cpp src\slices.cpp src\city.cpp src\search.cpp src\ltree.cpp src\galaxy.cpp src\glass.cpp src\graph.cpp src\demo.cpp src\updater.cpp src\model.cpp src\scan.cpp src\scan_mft.cpp src\scan_walk.cpp src\bench.cpp src\crash.cpp src\disk_refresh.cpp ^
+ tests\maps_tests.cpp src\gfx.cpp src\views.cpp src\slices.cpp src\city.cpp src\search.cpp src\ltree.cpp src\galaxy.cpp src\glass.cpp src\graph.cpp src\fractal.cpp src\demo.cpp src\updater.cpp src\model.cpp src\scan.cpp src\scan_mft.cpp src\scan_walk.cpp src\bench.cpp src\crash.cpp src\disk_refresh.cpp ^
  /Fobuild\maps-tests\ /Fe:build\maps-tests\maps_tests.exe /link /OPT:REF /OPT:ICF ^
- user32.lib gdi32.lib shell32.lib ole32.lib oleaut32.lib d2d1.lib dwrite.lib d3d11.lib dxgi.lib d3dcompiler.lib windowscodecs.lib dwmapi.lib advapi32.lib uxtheme.lib dbghelp.lib shlwapi.lib winhttp.lib || exit /b 1
+ user32.lib gdi32.lib shell32.lib ole32.lib oleaut32.lib d2d1.lib dwrite.lib d3d11.lib dxgi.lib d3dcompiler.lib windowscodecs.lib dwmapi.lib advapi32.lib uxtheme.lib dbghelp.lib shlwapi.lib winhttp.lib bcrypt.lib || exit /b 1
 build\maps-tests\maps_tests.exe
 exit /b %errorlevel%

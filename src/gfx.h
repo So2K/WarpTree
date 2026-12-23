@@ -1,4 +1,6 @@
 #pragma once
+#include <array>
+#include <future>
 #include "common.h"
 #include <d3d11.h>
 #include <dxgi1_2.h>
@@ -70,9 +72,24 @@ struct CircleInst {        // bubble
 };
 static_assert(sizeof(CircleInst) == 32, "circle");
 
+struct FracTile {          // one file on the fractal: its area on the map wrapped round it
+    float u0, v0, u1, v1;
+    uint32_t color, edges, ext, kind;  // kind: of file | ground height << 8 | top << 20, 4095 = 2 lifts; 254 a block (folder), edges = its level
+};
+static_assert(sizeof(FracTile) == 32, "fractile");
+
+struct FracView {          // camera, formula and marks; laid out as the start of the shader constants
+    float eye[3], tan;
+    float q[4], shape[4], hover[4], sel[4], group[4];
+    float iterations; uint32_t hiExt, moving; float star;  // shape[0] > 8: the Death Star, the rest of shape is where the dish looks
+    float win[4];          // the close-up on the map; all -1: none
+    float mid[4];          // cos and sin of the longitude u = mid[2], height of the tallest plate
+};
+static_assert(sizeof(FracView) == 144, "fracview");
+
 class Gfx {
 public:
-    bool Init(HWND hwnd);
+    bool Init(HWND h, bool software = true);  // software: may fall back to the processor
     void Resize(UINT w, UINT h);
     bool BeginFrame(uint32_t bg);         // clears; false if device lost
     void ClearRect(D2D1_RECT_F r, uint32_t color);  // fills a rect on the D3D side (under the maps)
@@ -91,12 +108,21 @@ public:
     void GpuTimerBegin(); void GpuTimerEnd();
     void DrawCity(D2D1_RECT_F vp, const float* viewProj, const float* eye, float fogNear, float fogFar, uint32_t bg,
                   int selIdx, int hoverIdx, const BoxInst* dyn, size_t nDyn);
+    // The fractal: files, texel -> file and texel -> colour of the wrapped map. Drawing returns true while more passes make it finer.
+    void SetFractalNear(const FracTile* t, size_t n, const uint32_t* ids, int w, int h);  // the close-up
+    void SetFractal(const FracTile* t, size_t n, const uint32_t* ids, const uint32_t* colors, int w, int h);
+    bool DrawFractal(D2D1_RECT_F clip, const FracView& v, uint32_t bg);
+    void WarmFractal();
+    std::shared_future<std::array<ComPtr<ID3DBlob>, 4>> fracCode;
+    double fracCompileMs = 0; float fracScale = 1;
     void BeginUI();
     void EndFrame(bool vsync);
     bool Snapshot(const wchar_t* pngPath);
     bool ReadPixels(std::vector<uint8_t>& out);  // BGRA, width*height*4, before Present
     ComPtr<ID3D11Texture2D> readStage;  // reads back the last drawn frame (call before EndFrame's present)
     void EndUIOnly();
+    bool lost = false, occluded = false;  // the card dropped everything we had on it; nobody can see the window
+    void Drop();
 
     ID2D1DeviceContext* dc() { return d2dc.Get(); }
     IDWriteFactory* dw() { return dwf.Get(); }
@@ -147,4 +173,11 @@ private:
     ComPtr<IDWriteFactory> dwf;
     ComPtr<ID2D1SolidColorBrush> brush;
     bool uiOpen = false;
+    ComPtr<ID3D11VertexShader> vsFull; ComPtr<ID3D11PixelShader> psFractal, psStar, psCopy;
+    ComPtr<ID3D11Buffer> cbFrac, fracBuf; ComPtr<ID3D11ShaderResourceView> fracSrv, fracIds, fracFar, fracAccSrv; UINT fracCap = 0;
+    ComPtr<ID3D11Buffer> nearBuf; ComPtr<ID3D11ShaderResourceView> nearSrv, nearIds; UINT nearCap = 0; ComPtr<ID3D11Texture2D> nearTex;
+    ComPtr<ID3D11Texture2D> fracAcc; ComPtr<ID3D11RenderTargetView> fracRtv; UINT fracW = 0, fracH = 0;
+    ComPtr<ID3D11BlendState> blendMean; ComPtr<ID3D11SamplerState> smpMap, smpLin;
+    FracView fracLast{}; int fracPass = 0, fracSoft = 0; bool fracFresh = true, fracFailed = false;
+    bool InitFractal();
 };

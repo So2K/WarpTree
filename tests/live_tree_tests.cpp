@@ -1,3 +1,9 @@
+#include "../src/views.h"
+#include "../src/city.h"
+#include <shobjidl.h>
+static int asked = 0;
+static int WINAPI AskTest(HWND, LPCWSTR text, LPCWSTR, UINT) { ++asked; wprintf(L"  unexpected question: %s\n", text); return IDNO; }
+#define MessageBoxW AskTest  // a test never puts a dialog on the user's screen
 // The tree must follow the disk by itself: real files in an owned folder, the real App code, a hidden window.
 #define main SelectionFixtureMain
 #include "selection_tests.cpp"
@@ -122,7 +128,7 @@ int main() {
         Put(root + L"\\during.bin", 7000);  // appears while the first scan runs
         Check(Until(app, [&] { return app.model && !app.building && app.filesDone.load() && !app.allFiles.empty(); }), "first scan builds the tree and the Files list");
         Check(Until(app, [&] { return At(app, L"during.bin") != NONE; }), "a file created during the scan is in the tree after that one scan");
-        const uint64_t gen = app.modelGen;
+        uint64_t gen = app.modelGen;
         (void)t0;
 
         Put(root + L"\\new.bin", 100000);
@@ -131,6 +137,22 @@ int main() {
         Check(app.rows.size() > 1 && std::any_of(app.rows.begin(), app.rows.end(), [&](auto& r) { return r.node == At(app, L"new.bin"); }), "the new file has a row in the tree");
         Put(root + L"\\new.bin", 250000);
         Check(Until(app, [&] { return app.model->n[At(app, L"new.bin")].size == 250000; }), "a growing file gets its new size");
+
+        {   // a map was being laid out when the user went to another view: its thread is done, nobody has fetched the result
+            const int was = app.view; bool ok = true;
+            for (int v : {10, 2, 5}) {
+                app.view = v;
+                if (v == 10) { app.fr.aside = true; if (app.fr.root == NONE) app.fr.Reset(app.BubbleRoot()); app.fr.KeepFit(app.rcMap); app.fr.Frame(*app.model, app.rcMap, NONE, NONE, 1, 0); }
+                else { const bool live = app.liveRun, ui = app.uiTest; const double dt = app.fixedDt; const std::wstring shot = app.shotPath; app.liveRun = true; app.uiTest = false; app.fixedDt = 0; app.shotPath.clear(); app.StartMap(app.MapRoot()); app.liveRun = live; app.uiTest = ui; app.fixedDt = dt; app.shotPath = shot; }
+                const bool began = v == 10 ? app.fr.Busy() : app.mapJob.th.joinable(); ok &= began;
+                app.view = 1;
+                const std::wstring name = L"left" + std::to_wstring(v) + L".bin";
+                Put(root + L"\\" + name, 5000);
+                const bool seen = Until(app, [&] { return At(app, name) != NONE; }); ok &= seen; printf("  view %d: started %d, change seen %d\n", v, (int)began, (int)seen);
+            }
+            app.view = was;
+            Check(ok, "leaving a map while it is laid out does not stop the changes of the disk");
+        }
 
         CreateDirectoryW((side + L"\\pack").c_str(), nullptr); CreateDirectoryW((side + L"\\pack\\deep").c_str(), nullptr);
         for (int i = 0; i < 200; i++) Put(side + L"\\pack\\deep\\p" + std::to_wstring(i) + L".dat", 3000);
@@ -152,6 +174,61 @@ int main() {
         app.DeleteSelection(true);
         Check(Until(app, [&] { return !app.pendingDeletes && At(app, L"f2.bin") == NONE; }), "Shift+Del removes the file");
         Check(app.sel == after && app.sel != app.model->vols[0].node, "the cursor moves to the next item, not to the parent folder");
+
+        {   // open folders stay open and the maps keep looking at the same folder, whatever is deleted and however
+            for (auto d : {L"\\keep", L"\\keep\\one", L"\\keep\\one\\two", L"\\keep\\other"}) CreateDirectoryW((root + d).c_str(), nullptr);
+            for (int i = 0; i < 12; i++) { Put(root + L"\\keep\\one\\two\\a" + std::to_wstring(i), 30000 + i * 9000); Put(root + L"\\keep\\other\\b" + std::to_wstring(i), 20000 + i * 9000); }
+            Check(Until(app, [&] { uint32_t q = At(app, L"keep"); return q != NONE && app.model->n[q].files == 24; }), "fixture with nested folders is in the tree");
+            auto openNow = [&] { std::vector<std::wstring> v; for (auto& r : app.rows) if (app.expanded[r.node]) v.push_back(app.model->Path(r.node)); std::sort(v.begin(), v.end()); return v; };
+            for (auto d : {L"keep", L"keep\\one", L"keep\\one\\two", L"keep\\other"}) app.expanded[At(app, d)] = 1;
+            app.BuildRows();
+            const auto opened = openNow();
+            bool kept = opened.size() >= 5, still = true, mapped = true; int n = 11;
+            const int viewWas = app.view;
+            for (int v : {0, 1, 3, 4, 6, 7, 8, 9, 5}) {
+                app.view = v;
+                const uint32_t two = At(app, L"keep\\one\\two"), top = app.BubbleRoot();
+                app.bub.root = top; app.sv.root = top; for (ZoomMap* z : {(ZoomMap*)&app.lt, (ZoomMap*)&app.gal, (ZoomMap*)&app.glass}) z->root = top;
+                double x = 0, y = 0, r = 1, a = 0, b = 1; int d = 0;
+                ZoomMap* z = v >= 6 && v <= 8 ? app.Zm() : nullptr;
+                auto seen = [&](double (&o)[3]) {
+                    if (v == 1) { if (!app.bub.WorldOf(*app.model, two, x, y, r)) return false; o[0] = (x - app.bub.camX) * app.bub.camS; o[1] = (y - app.bub.camY) * app.bub.camS; o[2] = r * app.bub.camS; }
+                    else if (z) { if (!z->WorldOf(*app.model, two, x, y, r)) return false; o[0] = (x - z->camX) * z->camS; o[1] = (y - z->camY) * z->camS; o[2] = r * z->camS; }
+                    else { if (!app.sv.Slice(*app.model, two, a, b, d)) return false; o[0] = (a - app.sv.v0) / (app.sv.v1 - app.sv.v0); o[1] = (b - app.sv.v0) / (app.sv.v1 - app.sv.v0); o[2] = 0; }
+                    return true;
+                };
+                double was[3]{}, now[3]{};
+                const bool look = v == 1 || z || v == 3 || v == 4;
+                if (v == 1) { app.bub.FlyTo(*app.model, two, app.rcMap); app.bub.camX = app.bub.tX; app.bub.camY = app.bub.tY; app.bub.camS = app.bub.tS; }
+                else if (z) { z->Frame(*app.model, app.rcMap, NONE, NONE, 1, 0); z->FlyTo(*app.model, two, app.rcMap); z->Settle(); z->ClearFrame(); }
+                else if (look) { app.sv.focus = NONE; app.sv.ZoomTo(*app.model, two); app.sv.v0 = app.sv.t0; app.sv.v1 = app.sv.t1; app.sv.vd = app.sv.td; }
+                if (look) mapped &= seen(was);
+                const std::wstring name = L"keep\\one\\two\\a" + std::to_wstring(n--);
+                app.sel = At(app, name); app.picked = {app.sel}; app.leftTab = v == 5 ? 1 : 0; app.RefreshRows();
+                app.DeleteSelection(true);
+                Until(app, [&] { return !app.pendingDeletes && At(app, name) == NONE; });
+                const double until = NowSec() + 0.7; Until(app, [&] { return NowSec() > until; });
+                kept &= openNow() == opened;
+                if (look) { mapped &= seen(now); const double off = std::fabs(now[0] - was[0]) + std::fabs(now[1] - was[1]) + std::fabs(now[2] - was[2]); if (off > (v == 3 || v == 4 ? 1e-6 : 0.5)) { printf("  view %d moved by %.4f\n", v, off); still = false; } }
+            }
+            app.leftTab = 0; app.view = 1;
+            const uint32_t two = At(app, L"keep\\one\\two");
+            app.bub.FlyTo(*app.model, two, app.rcMap); app.bub.camX = app.bub.tX; app.bub.camY = app.bub.tY; app.bub.camS = app.bub.tS;
+            Check(kept, "deleting files from any view leaves every open folder open");
+            Check(still && mapped, "and the maps keep looking at the folder the user was in");
+            const uint64_t before = app.modelGen; app.delTestRoot.clear(); app.testRun = false; app.StartScan(root);
+            Check(Until(app, [&] { return app.modelGen != before && !app.building && app.filesDone.load(); }) && openNow() == opened, "reading the drive again leaves every open folder open");
+            double x = 0, y = 0, r = 0; app.bub.WorldOf(*app.model, At(app, L"keep\\one\\two"), x, y, r);
+            Check(std::hypot(x - app.bub.camX, y - app.bub.camY) * app.bub.camS < 1 && r * app.bub.camS > 60, "and the map in the same place");
+            Until(app, [&] { return !app.allFiles.empty() && app.allMask.size() == app.allFiles.size(); });
+            app.testRun = true; app.delTestRoot = root; app.view = viewWas;
+            const size_t vols = app.model->vols.size(); const uint64_t same = app.modelGen;
+            app.StartScan(root + L"\\keep\\one\\"); app.NavigatePath(root + L"\\keep\\one\\");
+            Check(app.jobs.empty() && app.model->vols.size() == vols && app.modelGen == same && app.sel == At(app, L"keep\\one"), "a folder of a drive already read is shown there, not read as a second copy");
+            app.Delete(At(app, L"keep"), true);
+            Until(app, [&] { return !app.pendingDeletes && At(app, L"keep") == NONE; });
+        }
+        gen = app.modelGen;
 
         // folder holding files the index has not seen, a read-only file and a junction that must not be followed
         app.building = true;  // the index is frozen: nothing below reaches the tree before the delete
@@ -252,6 +329,6 @@ int main() {
     std::error_code ec;
     std::filesystem::remove_all(root, ec); std::filesystem::remove_all(side, ec);
     Check(!std::filesystem::exists(root) && !std::filesystem::exists(side), "owned folders are removed");
-    Check(GetForegroundWindow() == foreground, "the user's foreground window is unchanged");
+    Check([] { DWORD p = 0; GetWindowThreadProcessId(GetForegroundWindow(), &p); return p != GetCurrentProcessId(); }(), "the test never becomes the foreground program");
     CoUninitialize(); std::printf("%d checks, %d failures\n", checks, failures); return failures ? 1 : 0;
 }

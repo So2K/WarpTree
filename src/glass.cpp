@@ -2,6 +2,13 @@
 #include <cmath>
 #include <algorithm>
 #include <execution>
+#include <array>
+#include <condition_variable>
+#include <deque>
+#include <iterator>
+#include <map>
+#include <mutex>
+#include <thread>
 
 using P = Glass::P;
 
@@ -202,55 +209,128 @@ void Glass::KeepFit(D2D1_RECT_F v) {
     ZoomMap::KeepFit(v);
 }
 
+// Newton steps take milliseconds to tens of them per folder: never in a frame.
+struct Glass::Saw {
+    struct Job { Want want; Plan plan; std::vector<Cell> cells; };
+    std::mutex mu;
+    std::condition_variable wake, ready;
+    std::deque<std::shared_ptr<Job>> queue;                  // biggest on the screen first
+    std::vector<std::shared_ptr<Job>> done;
+    std::vector<std::thread> threads;
+    std::map<std::pair<uint32_t, uint64_t>, std::shared_ptr<Job>> flying;  // the window's side only: what is on order
+    bool quit = false;
+
+    void Start() {
+        if (!threads.empty()) return;
+        const int n = std::clamp((int)std::thread::hardware_concurrency() - 2, 1, 12);
+        for (int i = 0; i < n; i++) try { threads.emplace_back([this] { Work(); }); } catch (const std::system_error&) { break; }
+    }
+    void Work() {
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+        for (;;) {
+            std::shared_ptr<Job> j;
+            {
+                std::unique_lock<std::mutex> lk(mu);
+                wake.wait(lk, [&] { return quit || !queue.empty(); });
+                if (quit) return;
+                j = std::move(queue.front()); queue.pop_front();
+            }
+            try { j->cells = Finish(std::move(j->plan)); } catch (const std::bad_alloc&) { j->cells.clear(); }
+            { std::lock_guard<std::mutex> lk(mu); done.push_back(std::move(j)); }
+            ready.notify_one();
+        }
+    }
+    ~Saw() {
+        { std::lock_guard<std::mutex> lk(mu); quit = true; }
+        wake.notify_all();
+        for (auto& t : threads) t.join();
+    }
+};
+
+Glass::Glass() : saw(std::make_unique<Saw>()) {}
+Glass::~Glass() = default;
+
+void Glass::Forget(uint32_t node) {
+    if (auto it = cache.find(node); it != cache.end()) for (auto& [run, cut] : it->second) cut.stale = true;
+    auto& f = saw->flying;
+    f.erase(f.lower_bound({node, 0}), f.upper_bound({node, ~0ull}));
+}
+
+void Glass::ForgetAll() {
+    cache.clear();
+    saw->flying.clear();
+    std::lock_guard<std::mutex> lk(saw->mu);
+    saw->queue.clear(); saw->done.clear();
+}
+
 // What a folder holds, or a run [from, to) of it. Too many items for one cut are dealt into runs of about equal
 // weight, and each run is cut again as soon as it is big enough to see: nothing ever ends up in a nameless lump.
-std::vector<Glass::Cell> Glass::Make(const Model& m, const Want& q) {
+Glass::Plan Glass::Prepare(const Model& m, const Want& q) {
     const bool folder = q.from == NONE;
     // runs count in a copy of the list: the model reorders children while files grow and vanish
     const auto order = folder ? std::make_shared<const std::vector<uint32_t>>(m.Kids(q.node), m.Kids(q.node) + m.n[q.node].count) : q.order;
     const uint32_t* k = order->data();
     const uint32_t lo = folder ? 0 : q.from, hi = folder ? (uint32_t)order->size() : q.to;
+    Plan plan;
     double total = 0; size_t count = 0;
-    for (uint32_t j = lo; j < hi; j++) if (m.Live(k[j]) && m.n[k[j]].alloc) { total += (double)m.n[k[j]].alloc; count++; }
-    if (!count) return {};
+    for (uint32_t j = lo; j < hi; j++) if (m.Live(k[j]) && m.Share(k[j])) { total += (double)m.Share(k[j]); count++; }
+    if (!count) return plan;
     const double single = count <= 90 ? total / 1500 : total / 90, heap = total / 45;
-    struct Item { uint32_t node, from, to; };
-    std::vector<Item> items;
-    std::vector<double> weight;
-    Item run{NONE, NONE, NONE}; double sum = 0; int in = 0; uint32_t last = NONE;
+    auto put = [&](uint32_t node, uint32_t from, uint32_t to, uint32_t big, double weight) {
+        Cell c{}; c.node = node; c.from = from; c.to = to; if (node == NONE) c.order = order;
+        c.paint = FileColor(m, big); c.ext = m.n[m.Dominant(big)].ext;
+        if (node != NONE) c.paint = MixColor(c.paint, Hash01(node) < 0.5 ? 0x000000 : 0xFFFFFF, 0.16 * Hash01(node * 5 + 1));
+        plan.items.push_back(std::move(c)); plan.weight.push_back(weight);
+    };
+    double sum = 0; int in = 0; uint32_t from = 0, to = 0, big = NONE;
     auto close = [&] {
         if (!in) return;
-        items.push_back(in == 1 ? Item{last, NONE, NONE} : run);
-        weight.push_back(std::max(sum, total / 1500));
+        put(in == 1 ? big : NONE, in == 1 ? NONE : from, in == 1 ? NONE : to, big, std::max(sum, total / 1500));
         sum = 0; in = 0;
     };
     for (uint32_t j = lo; j < hi; j++) {
         uint32_t c = k[j];
-        if (!m.Live(c) || !m.n[c].alloc) continue;
-        const double a = (double)m.n[c].alloc;
-        if (a >= single) { close(); items.push_back({c, NONE, NONE}); weight.push_back(a); continue; }
-        if (!in) run = {NONE, j, j + 1};
-        run.to = j + 1; last = c; sum += a; in++;
+        if (!m.Live(c) || !m.Share(c)) continue;
+        const double a = (double)m.Share(c);
+        if (a >= single) { close(); put(c, NONE, NONE, c, a); continue; }
+        if (!in) { from = j; big = c; }
+        to = j + 1; sum += a; in++;
         if (sum >= heap) close();
     }
     close();
-    std::vector<P> in2 = q.poly;
-    if (folder) for (auto& p : in2) { p.x *= 0.94; p.y *= 0.94; }  // the folder's own frame stays visible around its contents
-    auto cells = Split(in2, weight, q.node + (folder ? 0 : q.from * 31 + 17));
-    for (size_t i = 0; i < cells.size(); i++) { cells[i].node = items[i].node; cells[i].from = items[i].from; cells[i].to = items[i].to; if (items[i].node == NONE) cells[i].order = order; }
+    plan.poly = q.poly;
+    if (folder) for (auto& p : plan.poly) { p.x *= 0.94; p.y *= 0.94; }  // the folder's own frame stays visible around its contents
+    plan.seed = q.node + (folder ? 0 : q.from * 31 + 17);
+    return plan;
+}
+
+std::vector<Glass::Cell> Glass::Finish(Plan p) {
+    auto cells = Split(p.poly, p.weight, p.seed);
+    for (size_t i = 0; i < cells.size(); i++) {
+        Cell &c = cells[i], &of = p.items[i];
+        c.node = of.node; c.from = of.from; c.to = of.to; c.order = std::move(of.order); c.paint = of.paint; c.ext = of.ext;
+    }
     return cells;
 }
 
-const std::vector<Glass::Cell>* Glass::Get(const Model& m, uint32_t node, const Cell& c, bool must) {
+void Glass::Keep(const Want& w, std::vector<Cell> cells) {
+    Cut& cut = cache[w.node][Run(w.from, w.to)];
+    cut.cells = std::move(cells); cut.order = w.order; cut.poly = w.poly; cut.stale = false;
+}
+
+const std::vector<Glass::Cell>* Glass::Get(const Model& m, uint32_t node, const Cell& c, bool must, Part* out, double r) {
     const std::vector<P>& poly = c.poly;
     // the cells depend on the shape they fill: a folder whose own cell moved is cut again
     auto same = [&](const Cut& u) { return u.order == c.order && u.poly.size() == poly.size() && std::equal(u.poly.begin(), u.poly.end(), poly.begin(), [](const P& a, const P& b) { return a.x == b.x && a.y == b.y; }); };
-    if (auto it = cache.find(node); it != cache.end()) if (auto f = it->second.find(Run(c.from, c.to)); f != it->second.end() && same(f->second)) return &f->second.cells;
-    Want w{node, c.from, c.to, poly, c.order};
-    if (!must) { needMore = true; pending.push_back(std::move(w)); return nullptr; }
-    Cut& cut = cache[node][Run(c.from, c.to)];
-    cut.cells = Make(m, w); cut.order = w.order; cut.poly = std::move(w.poly);
-    return &cut.cells;
+    const std::vector<Cell>* old = nullptr;
+    if (auto it = cache.find(node); it != cache.end()) if (auto f = it->second.find(Run(c.from, c.to)); f != it->second.end() && same(f->second)) {
+        if (!f->second.stale) return &f->second.cells;
+        old = &f->second.cells;
+    }
+    Want w{node, c.from, c.to, poly, c.order, r};
+    if (!must) { out->pending.push_back(std::move(w)); return old; }
+    Keep(w, Finish(Prepare(m, w)));
+    return &cache[node][Run(c.from, c.to)].cells;
 }
 
 bool Glass::WorldOf(const Model& m, uint32_t node, double& x, double& y, double& r) {
@@ -276,7 +356,8 @@ bool Glass::WorldOf(const Model& m, uint32_t node, double& x, double& y, double&
     return true;
 }
 
-void Glass::Draw(uint32_t node, const Cell& c, double sx, double sy, double sr, uint32_t color, uint32_t flags, uint32_t ext) {
+void Glass::Draw(uint32_t node, const Cell& c, double sx, double sy, double sr, uint32_t color, uint32_t flags, uint32_t ext, Part& out) const {
+    auto &pts = out.pts; auto &polys = out.polys; auto &tris = out.tris;
     const size_t n = c.poly.size();
     Poly h{node, (uint32_t)pts.size(), (uint32_t)n, 1e30f, 1e30f, -1e30f, -1e30f};
     for (auto& p : c.poly) {
@@ -299,20 +380,19 @@ void Glass::Draw(uint32_t node, const Cell& c, double sx, double sy, double sr, 
     }
 }
 
-void Glass::Walk(const Model& m, uint32_t node, const Cell& c, double wx, double wy, double wr, int depth) {
+void Glass::Walk(const Model& m, uint32_t node, const Cell& c, double wx, double wy, double wr, int depth, Part& out, std::vector<Task>* later) const {
     double sx = X(wx), sy = Y(wy), sr = wr * camS;
-    if (sr < 0.8 || c.poly.empty() || !Seen(sx, sy, sr) || tris.size() > 1500000 || depth > 120) return;
+    if (sr < 0.8 || c.poly.empty() || !Seen(sx, sy, sr) || out.tris.size() > 1500000 || depth > 120 || !m.Live(node)) return;
     const bool dir = m.IsDir(node);
     const uint32_t mark = (node == sel ? 16 : 0) | (node == hover ? 32 : 0);
-    const uint32_t shade = MixColor(FileColor(m, node), Hash01(node) < 0.5 ? 0x000000 : 0xFFFFFF, 0.16 * Hash01(node * 5 + 1));
     const double in = c.inner * sr;
-    const std::vector<Cell>* kids = dir && sr > 9 ? Get(m, node, c, false) : nullptr;
+    const std::vector<Cell>* kids = dir && sr > 9 ? const_cast<Glass*>(this)->Get(m, node, c, false, &out, sr) : nullptr;
     if (!dir || !kids || kids->empty()) {
-        Draw(node, c, sx, sy, sr, m.n[node].flags & NF_PENDING ? 0x404040 : shade, mark, m.n[m.Dominant(node)].ext);
-        if (in > (dir ? 34 : 20) * S) labels.push_back({node, (float)sx, (float)sy, (float)in, dir, false});
+        Draw(node, c, sx, sy, sr, m.n[node].flags & NF_PENDING ? 0x404040 : c.paint, mark, c.ext, out);
+        if (in > (dir ? 34 : 20) * S) out.labels.push_back({node, (float)sx, (float)sy, (float)in, dir, false});
         return;
     }
-    Draw(node, c, sx, sy, sr, DepthColor(depth), 64 | mark, NONE);
+    Draw(node, c, sx, sy, sr, DepthColor(depth), 64 | mark, NONE, out);
     if (in > 34 * S && depth > 0) {
         // the name sits on the top edge of the frame, above the middle of the cell
         double top = 0;
@@ -320,50 +400,113 @@ void Glass::Walk(const Model& m, uint32_t node, const Cell& c, double wx, double
             const P &a = c.poly[i], &b = c.poly[(i + 1) % c.poly.size()];
             if ((a.x <= 0) != (b.x <= 0)) top = std::min(top, a.y + (b.y - a.y) * (0 - a.x) / (b.x - a.x));
         }
-        labels.push_back({node, (float)sx, (float)(sy + top * sr + 14 * S), (float)(in * 1.6), true, true});
+        out.labels.push_back({node, (float)sx, (float)(sy + top * sr + 14 * S), (float)(in * 1.6), true, true});
     }
-    Panes(m, node, *kids, wx, wy, wr, depth);
+    if (later) later->push_back({node, nullptr, kids, wx, wy, wr, depth});
+    else Panes(m, node, *kids, wx, wy, wr, depth, out, nullptr);
 }
 
-void Glass::Panes(const Model& m, uint32_t node, const std::vector<Cell>& cells, double wx, double wy, double wr, int depth) {
+void Glass::Panes(const Model& m, uint32_t node, const std::vector<Cell>& cells, double wx, double wy, double wr, int depth, Part& out, std::vector<Task>* later) const {
     for (auto& k : cells) {
         const double x = wx + k.x * wr, y = wy + k.y * wr, r = wr * k.s;
-        if (k.node != NONE) { Walk(m, k.node, k, x, y, r, depth + 1); continue; }
+        if (k.node != NONE) {
+            if (later) later->push_back({k.node, &k, nullptr, x, y, r, depth + 1}); else Walk(m, k.node, k, x, y, r, depth + 1, out, nullptr);
+            continue;
+        }
         const double sx = X(x), sy = Y(y), sr = r * camS;
-        if (sr < 0.8 || k.poly.empty() || !Seen(sx, sy, sr) || tris.size() > 1500000) continue;
-        const std::vector<Cell>* in = sr > 7 ? Get(m, node, k, false) : nullptr;
-        if (in && !in->empty()) { Panes(m, node, *in, x, y, r, depth); continue; }
-        // still a speck: the colour of the biggest item in it
-        uint32_t big = node;
-        for (uint32_t j = k.from; j < k.to; j++) if (uint32_t c = (*k.order)[j]; m.Live(c) && m.n[c].alloc) { big = c; break; }
-        Draw(node, k, sx, sy, sr, FileColor(m, big), 0, m.n[m.Dominant(big)].ext);
+        if (sr < 0.8 || k.poly.empty() || !Seen(sx, sy, sr) || out.tris.size() > 1500000) continue;
+        const std::vector<Cell>* in = sr > 7 ? const_cast<Glass*>(this)->Get(m, node, k, false, &out, sr) : nullptr;
+        if (in && !in->empty()) {
+            if (later) later->push_back({node, nullptr, in, x, y, r, depth}); else Panes(m, node, *in, x, y, r, depth, out, nullptr);
+            continue;
+        }
+        Draw(node, k, sx, sy, sr, k.paint, 0, k.ext, out);  // still a speck: the colour of the biggest item in it
     }
 }
 
 void Glass::Frame(const Model& m, D2D1_RECT_F v, uint32_t hov, uint32_t se, float scale, double) {
+    kept.swap(tris);  // its memory is written over: filling 10 MB with zeros first would cost as much as the panes
     Begin(v, hov, se, scale);
-    polys.clear(); pts.clear();
+    polys.clear(); pts.clear(); pending.clear();
     if (cache.size() > 60000) cache.clear();
     if (root == NONE || !m.Live(root) || !m.n[root].alloc) return;
-    deadline = NowSec() + 0.008;
     if (frame.empty()) Shape(0.7);
-    const Cell c = Whole();
-    pending.clear();
-    Walk(m, root, c, 0, 0, 1, 0);
-    SortLabels(300);
-    if (pending.empty()) return;
-    // cut what was missing on all cores, for a few milliseconds; the next frame shows it and asks for more
-    std::vector<std::vector<Cell>> made(pending.size());
-    std::vector<size_t> order(pending.size());
-    for (size_t i = 0; i < order.size(); i++) order[i] = i;
-    std::vector<char> ok(pending.size());
-    deadline = NowSec() + 0.007;
-    std::for_each(std::execution::par, order.begin(), order.end(), [&](size_t i) {
-        if (i != 0 && NowSec() > deadline) return;  // at least one per frame, whatever it costs
-        made[i] = Make(m, pending[i]);
-        ok[i] = 1;
+    const Cell whole = Whole();
+    auto& fly = saw->flying;
+    auto land = [&] {
+        std::vector<std::shared_ptr<Saw::Job>> done;
+        { std::lock_guard<std::mutex> lk(saw->mu); done.swap(saw->done); }
+        for (auto& j : done) if (auto it = fly.find({j->want.node, Run(j->want.from, j->want.to)}); it != fly.end() && it->second == j) { Keep(j->want, std::move(j->cells)); fly.erase(it); }
+    };
+    land();
+
+    // The top of the picture is walked here until there is enough to share out; the rest goes to all cores.
+    // Every task writes a part of its own, and the parts stay in the order of the walk: folders under their contents.
+    std::vector<Task> tasks{{root, &whole, nullptr, 0, 0, 1, 0}}, next;
+    size_t used = 0;
+    auto part = [&]() -> Part& { if (used == parts.size()) parts.emplace_back(); Part& p = parts[used++]; p.tris.clear(); p.polys.clear(); p.pts.clear(); p.labels.clear(); p.pending.clear(); return p; };
+    parts.reserve(512);
+    auto run = [&](const Task& t, Part& out, std::vector<Task>* later) { if (t.panes) Panes(m, t.node, *t.panes, t.x, t.y, t.r, t.depth, out, later); else Walk(m, t.node, *t.cell, t.x, t.y, t.r, t.depth, out, later); };
+    Part& top = part();
+    for (int level = 0; level < 8 && !tasks.empty() && tasks.size() < 160; level++) { next.clear(); for (auto& t : tasks) run(t, top, &next); tasks.swap(next); }
+    const size_t bunch = std::max<size_t>(1, tasks.size() / 256 + 1), many = (tasks.size() + bunch - 1) / bunch, first = used;
+    for (size_t i = 0; i < many; i++) part();
+    std::vector<size_t> at(many);
+    for (size_t i = 0; i < many; i++) at[i] = i;
+    std::for_each(std::execution::par, at.begin(), at.end(), [&](size_t i) { for (size_t q = i * bunch; q < std::min(tasks.size(), (i + 1) * bunch); q++) run(tasks[q], parts[first + i], nullptr); });
+
+    std::vector<std::array<size_t, 3>> from(used);
+    size_t nt = 0, np = 0, ns = 0;
+    for (size_t i = 0; i < used; i++) { from[i] = {nt, np, ns}; nt += parts[i].tris.size(); np += parts[i].polys.size(); ns += parts[i].pts.size(); }
+    tris.swap(kept); tris.resize(nt); polys.resize(np); pts.resize(ns);
+    at.resize(used); for (size_t i = 0; i < used; i++) at[i] = i;
+    std::for_each(std::execution::par, at.begin(), at.end(), [&](size_t i) {
+        Part& p = parts[i]; const auto [a, b, c] = from[i];
+        std::copy(p.tris.begin(), p.tris.end(), tris.begin() + a);
+        std::copy(p.pts.begin(), p.pts.end(), pts.begin() + c);
+        for (size_t q = 0; q < p.polys.size(); q++) { polys[b + q] = p.polys[q]; polys[b + q].first += (uint32_t)c; }
     });
-    for (size_t i = 0; i < made.size(); i++) if (ok[i]) { Want& w = pending[i]; Cut& cut = cache[w.node][Run(w.from, w.to)]; cut.order = w.order; cut.poly = std::move(w.poly); cut.cells = std::move(made[i]); }
+    for (size_t i = 0; i < used; i++) {
+        labels.insert(labels.end(), parts[i].labels.begin(), parts[i].labels.end());
+        std::move(parts[i].pending.begin(), parts[i].pending.end(), std::back_inserter(pending));
+    }
+    SortLabels(300);
+
+    // What is missing is cut in the background, the biggest on the screen first. What nobody waits for any more is dropped.
+    std::stable_sort(pending.begin(), pending.end(), [](const Want& a, const Want& b) { return a.r > b.r; });
+    std::vector<std::shared_ptr<Saw::Job>> parked;
+    { std::lock_guard<std::mutex> lk(saw->mu); for (auto& j : saw->queue) if (auto it = fly.find({j->want.node, Run(j->want.from, j->want.to)}); it != fly.end() && it->second == j) { parked.push_back(j); fly.erase(it); } saw->queue.clear(); }
+    needMore = !pending.empty() || !fly.empty();
+    if (!needMore) { parked.clear(); return; }
+    std::map<std::pair<uint32_t, uint64_t>, std::shared_ptr<Saw::Job>> before;
+    for (auto& j : parked) before[{j->want.node, Run(j->want.from, j->want.to)}] = j;
+    parked.clear();
+    std::deque<std::shared_ptr<Saw::Job>> line;
+    const double until = NowSec() + 0.002;
+    for (auto& w : pending) {
+        const std::pair<uint32_t, uint64_t> key{w.node, Run(w.from, w.to)};
+        if (fly.contains(key)) continue;
+        std::shared_ptr<Saw::Job> j;
+        auto equal = [&](const Want& o) { return o.order == w.order && o.poly.size() == w.poly.size() && std::equal(o.poly.begin(), o.poly.end(), w.poly.begin(), [](const P& a, const P& b) { return a.x == b.x && a.y == b.y; }); };
+        if (auto it = before.find(key); it != before.end() && equal(it->second->want)) j = it->second;
+        else {
+            if (!line.empty() && NowSec() > until) continue;  // the list of a folder is read here, the model belongs to this thread
+            j = std::make_shared<Saw::Job>();
+            j->want = std::move(w); j->plan = Prepare(m, j->want);
+        }
+        fly[key] = j; line.push_back(std::move(j));
+    }
+    saw->Start();
+    { std::lock_guard<std::mutex> lk(saw->mu); saw->queue = std::move(line); }
+    saw->wake.notify_all();
+    if (saw->threads.empty()) {  // no threads to be had: one cut a frame, here
+        std::shared_ptr<Saw::Job> j;
+        { std::lock_guard<std::mutex> lk(saw->mu); if (!saw->queue.empty()) { j = saw->queue.front(); saw->queue.pop_front(); } }
+        if (j) { j->cells = Finish(std::move(j->plan)); std::lock_guard<std::mutex> lk(saw->mu); saw->done.push_back(j); }
+        return;
+    }
+    std::unique_lock<std::mutex> lk(saw->mu);
+    saw->ready.wait_for(lk, std::chrono::milliseconds(2), [&] { return !saw->done.empty(); });
 }
 
 uint32_t Glass::Pick(float x, float y) const {

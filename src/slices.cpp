@@ -24,13 +24,14 @@ bool SliceView::Slice(const Model& m, uint32_t node, double& f0, double& f1, int
     for (size_t q = chain.size(); q-- > 0;) {
         const Node& p = m.n[parent];
         if (!p.alloc) return false;
+        const double room = (double)m.Room(parent);
         double span = f1 - f0, acc = f0;
         const uint32_t* k = m.Kids(parent);
         bool found = false;
         for (uint32_t j = 0; j < p.count; j++) {
             uint32_t ch = k[j];
-            if (!m.Live(ch) || m.n[ch].alloc == 0) continue;
-            double w = span * (double)m.n[ch].alloc / (double)p.alloc;
+            if (!m.Live(ch) || m.Share(ch) == 0) continue;
+            double w = span * (double)m.Share(ch) / room;
             if (ch == chain[q]) { f0 = acc; f1 = acc + w; found = true; break; }
             acc += w;
         }
@@ -76,7 +77,8 @@ bool SliceView::Animate(double dt) {
     double c = (v0 + v1) / 2, tc = (t0 + t1) / 2;
     double ls = std::log(std::max(s, 1e-300)), lt = std::log(std::max(ts, 1e-300));
     double ns = std::exp(ls + (lt - ls) * k);
-    double nc = c + (tc - c) * k;
+    // the point under the cursor stays: the centre follows the change of the span, not of time
+    double nc = c + (tc - c) * (std::fabs(lt - ls) > 1e-6 ? std::clamp((s - ns) / (s - ts), 0.0, 1.0) : k);
     v0 = nc - ns / 2; v1 = nc + ns / 2;
     vd += (td - vd) * k;
     bool moving = std::fabs(lt - std::log(ns)) > 1e-3 || std::fabs(nc - tc) > ts * 1e-3 || std::fabs(td - vd) > 1e-3;
@@ -167,13 +169,14 @@ void SliceView::Walk(const Model& m, uint32_t node, double f0, double f1, int de
         }
     }
     if (!dir || n.count == 0 || n.alloc == 0) return;
+    const double room = (double)m.Room(node);
     double sp = f1 - f0, acc = f0;
     const uint32_t* k = m.Kids(node);
     double fullPx = flame ? (vp.right - vp.left) : TAU * R;
     for (uint32_t j = 0; j < n.count; j++) {
         uint32_t ch = k[j];
-        if (!m.Live(ch) || m.n[ch].alloc == 0) continue;
-        double c0 = acc, c1 = acc + sp * (double)m.n[ch].alloc / (double)n.alloc;
+        if (!m.Live(ch) || m.Share(ch) == 0) continue;
+        double c0 = acc, c1 = acc + sp * (double)m.Share(ch) / room;
         acc = c1;
         if (c1 <= v0) continue;
         if (c0 >= v1) break;

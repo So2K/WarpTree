@@ -2,7 +2,9 @@
 #include "views.h"
 #include "city.h"
 #include "zoommap.h"
+#include "fractal.h"
 #include "disk_refresh.h"
+#include <array>
 #include <windowsx.h>
 #include <shellapi.h>
 #include <shlobj.h>
@@ -24,15 +26,13 @@
 #include <cstdio>
 
 // UI language: Russian or English, chosen in the toolbar (default: the system UI language).
-static bool g_en = false;
+static std::atomic<bool> g_en{false};
 static inline const wchar_t* T(const wchar_t* ru, const wchar_t* en) { return g_en ? en : ru; }
-extern const wchar_t* g_pcName;
+extern std::atomic<const wchar_t*> g_pcName;
 
 std::shared_ptr<VolScan> ScanTarget(const std::wstring& target, bool forceWalk, std::atomic<uint64_t>* prog, std::wstring* note, unsigned threads = 0, const std::atomic<bool>* cancel = nullptr);
 int RunBench(int argc, wchar_t** argv);
 std::shared_ptr<VolScan> MakeDemoScan();
-bool CheckForUpdate(std::wstring& version, std::wstring& url);
-bool DownloadFile(const std::wstring& url, const std::wstring& path);
 struct SearchQuery { std::vector<std::wstring> terms; uint32_t extId = NONE; bool hasExt = false; bool impossible = false; };
 SearchQuery ParseQuery(const Model& m, const std::wstring& q);
 bool QueryRefines(const std::wstring& nq, const std::wstring& oq, const Model& m);
@@ -53,6 +53,7 @@ static bool Gone(const std::wstring& path);
 #define WM_UPDATEREADY (WM_APP + 8)
 #define WM_DISKREFRESH (WM_APP + 9)
 #define WM_PATHCHECK (WM_APP + 10)
+#define WM_DRIVES (WM_APP + 11)
 struct PathCheck { std::wstring path; DWORD attributes; uint64_t generation; };
 static LRESULT CALLBACK PathEditProc(HWND, UINT, WPARAM, LPARAM);
 
@@ -67,7 +68,12 @@ static inline bool In(const D2D1_RECT_F& r, float x, float y) { return x >= r.le
 // ---------- text layout cache ----------
 struct TextCache {
     struct E { ComPtr<IDWriteTextLayout> l; };
-    std::unordered_map<uint64_t, E> map;
+    // Two generations: what was not asked for since the last turn-over is let go a few at a time. Freeing thousands
+    // of layouts at once stopped the window for 60-90 ms, every few seconds of a zoom.
+    std::unordered_map<uint64_t, E> map, old;
+    std::vector<E> gone;
+    void Clear() { map.clear(); old.clear(); gone.clear(); }
+    void Sweep() { for (int i = 0; i < 60 && !gone.empty(); i++) gone.pop_back(); }  // once a frame
     IDWriteTextLayout* Get(IDWriteFactory* f, IDWriteTextFormat* fmt, const wchar_t* s, UINT32 len, float w, float h) {
         uint64_t k = 1469598103934665603ull;
         for (UINT32 i = 0; i < len; i++) k = (k ^ s[i]) * 1099511628211ull;
@@ -75,7 +81,15 @@ struct TextCache {
         k ^= ((uint64_t)(uint32_t)(w * 4) << 20) ^ ((uint64_t)(uint32_t)(h * 4) << 42) ^ len;
         auto it = map.find(k);
         if (it != map.end()) return it->second.l.Get();
-        if (map.size() > 12000) map.clear();
+        if (auto was = old.find(k); was != old.end()) {
+            ComPtr<IDWriteTextLayout> l = std::move(was->second.l);
+            if (l) { auto* p = l.Get(); map.emplace(k, E{std::move(l)}); return p; }
+        }
+        if (map.size() > 3000 && gone.empty()) {
+            gone.reserve(old.size());
+            for (auto& [key, e] : old) if (e.l) gone.push_back(std::move(e));
+            old = std::move(map); map = {}; map.reserve(4000);
+        }
         ComPtr<IDWriteTextLayout> l;
         if (FAILED(f->CreateTextLayout(s, len, fmt, std::max(1.f, w), std::max(1.f, h), &l))) return nullptr;
         auto* p = l.Get();
@@ -87,7 +101,7 @@ struct TextCache {
 struct Row { uint32_t node; uint16_t depth; };
 struct Btn { D2D1_RECT_F r; int id; };
 
-enum { B_SCAN_ALL = 1, B_FOLDER, B_RESCAN, B_ELEVATE, B_VIEW0, B_VIEW1, B_VIEW2, B_TAB_TREE, B_TAB_FILES, B_UP, B_FIT, B_VIEW3 = 60, B_VIEW4 = 61, B_VIEW5 = 62, B_VIEW6 = 63, B_LANG = 64, B_UPDATE = 65, B_STOP = 66, B_VIEW7 = 67, B_VIEW8 = 68, B_VIEW9 = 69, B_LEGEND = 70, B_PACE0 = 80, B_PACE1 = 81, B_PACE2 = 82, B_FUN = 83, B_DRIVE = 100 };
+enum { B_SCAN_ALL = 1, B_FOLDER, B_RESCAN, B_ELEVATE, B_VIEW0, B_VIEW1, B_VIEW2, B_TAB_TREE, B_TAB_FILES, B_UP, B_FIT, B_VIEW3 = 60, B_VIEW4 = 61, B_VIEW5 = 62, B_VIEW6 = 63, B_LANG = 64, B_UPDATE = 65, B_STOP = 66, B_VIEW7 = 67, B_VIEW8 = 68, B_VIEW9 = 69, B_LEGEND = 70, B_PACE0 = 80, B_PACE1 = 81, B_PACE2 = 82, B_FUN = 83, B_SHAPE0 = 84, B_SHAPE1 = 85, B_SHAPE2 = 86, B_VIEW10 = 87, B_PATH = 88, B_PATHCOPY = 89, B_DRIVE = 100 };
 
 struct Job {
     std::wstring target;
@@ -180,7 +194,7 @@ public:
     uint32_t hiExt = NONE;
 
     std::vector<uint32_t> allFiles, fileRows;
-    std::vector<uint64_t> allMask, pendingMask;  // name signatures, same order as allFiles (built by the search worker)
+    std::vector<uint64_t> allMask, pendingMask; std::vector<uint32_t> pendingRows;  // name signatures, same order as allFiles (built by the search worker)
     std::wstring filter;
     bool filterFocus = false;
     int fileSel = -1;
@@ -193,23 +207,53 @@ public:
     Galaxy gal;     // galaxy (view 7)
     Glass glass;    // stained glass (view 8)
     Graph graph;    // graph (view 9)
-    ZoomMap* Zm() { return view == 6 ? (ZoomMap*)&lt : view == 7 ? (ZoomMap*)&gal : view == 8 ? (ZoomMap*)&glass : view == 9 ? (ZoomMap*)&graph : nullptr; }
+    Fractal fr;     // fractal (view 10)
+    uint32_t autoSel = NONE;  // chosen by the program, not by the user
+    // The treemap and the city are laid out beside the window; the last picture stays until the new one is whole.
+    struct MapJob { std::thread th; std::atomic<bool> done{false}, quit{false}; int view = 0; uint64_t ver = 0; Treemap tm; City city; std::vector<int> order; } mapJob;
+    bool mapNow = false; double mapBuiltAt = 0;
+    void StartMap(uint32_t root);
+    bool MapReady(uint32_t root);     // takes over what is ready; true: the picture on screen is good for now
+    void HaltMaps();                  // the model is about to change: nobody may be reading it
+    bool Sync() const { return uiTest || (perfMode && !liveRun) || fixedDt > 0 || !shotPath.empty() || !promoPath.empty(); }  // tests wait for the picture
+    App() = default;
+    ~App() { HaltMaps(); }
+    ZoomMap* Zm() { return view == 6 ? (ZoomMap*)&lt : view == 7 ? (ZoomMap*)&gal : view == 8 ? (ZoomMap*)&glass : view == 9 ? (ZoomMap*)&graph : view == 10 ? (ZoomMap*)&fr : nullptr; }
     void DrawFaces();
     void DrawFace(int kind, float x, float y, float r, float a);
-    ComPtr<ID2D1Bitmap> faceSheet[4]; ID2D1DeviceContext* faceDc = nullptr;  // all the emoji, drawn once
+    bool MakeFaces(double budget = 1e9);  // false: not finished yet
+    int faceNext = 0; double faceStep = 0; bool faceIdle = false, faceBad = false; ComPtr<ID2D1BitmapRenderTarget> faceRt;
+    static constexpr int FACE_COLS = 6, FACE_SHEETS = 5;  // cells of 16 to 256 px
+    ComPtr<ID2D1Bitmap> faceSheet[FACE_SHEETS]; ComPtr<IDWriteTextFormat> faceFmt; ID2D1DeviceContext* faceDc = nullptr; double faceMs = 0;
     D2D1_RECT_F LegendRect() const;
+    std::vector<std::pair<D2D1_RECT_F, uint32_t>> foldRows;  // the list of folders of the fractal
     void DrawLegend();
     void DrawMapButtons();
     void DrawHoverCard();
     std::vector<std::pair<int, uint64_t>> legend; uint64_t legendVer = ~0ull; bool legendFun = false;
+    float shotZoom = 0;               // --zoom: how far a test shot zooms in at the cursor
     float shotMx = -1, shotMy = -1;   // --mouse: where the cursor is on a test shot
-    void ForgetMaps() { bub.packs.clear(); lt.ForgetAll(); gal.ForgetAll(); glass.ForgetAll(); graph.ForgetAll(); }
-    void ForgetMaps(uint32_t node) { bub.packs.erase(node); lt.Forget(node); gal.Forget(node); glass.Forget(node); graph.Forget(node); }
+    void ForgetMaps() { bub.packs.clear(); lt.ForgetAll(); gal.ForgetAll(); glass.ForgetAll(); graph.ForgetAll(); fr.ForgetAll(); }
+    void ForgetMaps(uint32_t node) { bub.packs.erase(node); lt.Forget(node); gal.Forget(node); glass.Forget(node); graph.Forget(node); fr.Forget(node); }
     void DrawZoomLabels(ZoomMap& z);
     bool deleteStarted = false, bombShot = false, bombDone = false;
     double lastDragMove = 0; bool rightDown = false, midDown = false, spaceDown = false;
     void PanView(float dx, float dy);
+    void SetView(int v);
+    void KeyMenu();
+    void FilterChanged();
+    size_t filterCaret = 0; float filterShift = 0; std::wstring caretFor;
+    int wheelRest = 0; float minWide = 800; bool closing = false; double watchTry = 0, closeAt = 0, lostAt = 0; uint64_t drivesAsked = 0; std::wstring missing;
+    bool Revive();
+    void DrivesLater();
+    void PathBox(uint32_t node);      // keeps the hidden edit box of the path bar in step
     void DrawCrumb(uint32_t node);
+    void ClosePath();
+    bool pathEditing = false; D2D1_RECT_F rcPath{};
+    // What the current map shows, tied to a folder: when sizes change everything is laid out anew, and the camera follows that folder.
+    struct Look { uint32_t node = NONE; double x = 0, y = 0, r = 1; std::wstring path; };
+    Look TakeLook();
+    void KeepLook(Look look);
     std::vector<uint32_t> crumbChain;
     void CityKeys();
     void BombDelete(uint32_t node);
@@ -242,14 +286,14 @@ public:
     std::deque<std::wstring> typeQueue;
     std::condition_variable typeCv;
     std::unordered_set<std::wstring> typeAsked;
-    std::thread typeThread;
+    std::thread typeThread; int typeTongue = 0;  // language of the names, counted under typeMu
     bool quitting = false;
 
     std::wstring shotPath, flyPath; int shotFrames = 0;
-    bool perfMode = false, testRun = false; double renderMs = 0, segWalk = 0, segUi = 0, segPresent = 0;
+    bool perfMode = false, testRun = false, liveRun = false; double renderMs = 0, segWalk = 0, segUi = 0, segPresent = 0;
     void RunPerf();
     bool demoMode = false;
-    std::wstring updVersion, updUrl; bool updBusy = false;
+    std::wstring updVersion, updUrl, updSha; bool updBusy = false;
     void StartUpdateCheck();
     void InstallUpdate();
     std::wstring promoPath;
@@ -267,6 +311,8 @@ public:
     uint32_t pendingDeletes = 0;
     IContextMenu2* cm2 = nullptr;
     IContextMenu3* cm3 = nullptr;
+    HMENU shellSub = nullptr;               // the Explorer part of the open menu, filled when it is first opened
+    std::function<void()> fillShellSub;
 
     // ---- lifecycle ----
     void CreateFonts();
@@ -402,7 +448,7 @@ void App::CreateFonts() {
         mk(ls[i] * S, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_CENTER, fLab[i]);
         mk(ls[i] * 0.85f * S, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_CENTER, fLabR[i]);
     }
-    tc.map.clear();
+    tc.Clear();
     ComPtr<ID2D1Factory> fac; g.dc()->GetFactory(&fac);
     auto tri = [&](bool open, ComPtr<ID2D1PathGeometry>& out) {
         out.Reset();
@@ -433,8 +479,9 @@ void App::LoadSettings() {
         g_pcName = T(L"Этот компьютер", L"This PC");
     }
     view = GetPrivateProfileIntW(L"ui", L"view", 0, ini.c_str());
-    view = std::clamp(view, 0, 9);
+    view = std::clamp(view, 0, 10);
     gal.pace = std::clamp((int)GetPrivateProfileIntW(L"ui", L"pace", 1, ini.c_str()), 0, 2);
+    fr.shape = std::clamp((int)GetPrivateProfileIntW(L"ui", L"form", 1, ini.c_str()), 0, 2);
     graph.SetFun(GetPrivateProfileIntW(L"ui", L"emoji", 0, ini.c_str()) == 1);
     wchar_t b[64];
     GetPrivateProfileStringW(L"ui", L"splitX", L"0.64", b, 64, ini.c_str()); splitX = std::clamp((float)_wtof(b), 0.2f, 0.9f);
@@ -449,6 +496,7 @@ void App::SaveSettings() {
     _snwprintf_s(b, _TRUNCATE, L"%d", view); WritePrivateProfileStringW(L"ui", L"view", b, ini.c_str());
     _snwprintf_s(b, _TRUNCATE, L"%d", gal.pace); WritePrivateProfileStringW(L"ui", L"pace", b, ini.c_str());
     WritePrivateProfileStringW(L"ui", L"emoji", graph.Fun() ? L"1" : L"0", ini.c_str());
+    WritePrivateProfileStringW(L"ui", L"form", std::to_wstring(fr.shape).c_str(), ini.c_str());
     WritePrivateProfileStringW(L"ui", L"lang", g_en ? L"1" : L"0", ini.c_str());
     _snwprintf_s(b, _TRUNCATE, L"%.3f", splitX); WritePrivateProfileStringW(L"ui", L"splitX", b, ini.c_str());
     _snwprintf_s(b, _TRUNCATE, L"%.3f", splitY); WritePrivateProfileStringW(L"ui", L"splitY", b, ini.c_str());
@@ -458,23 +506,38 @@ void App::SaveSettings() {
     if (!t.empty()) WritePrivateProfileStringW(L"scan", L"targets", t.c_str(), ini.c_str());
 }
 
-void App::EnumDrives() {
-    drives.clear();
+static std::vector<Drive> ReadDrives(bool remote) {
+    std::vector<Drive> drives;
     DWORD mask = GetLogicalDrives();
     for (int i = 0; i < 26; i++) {
         if (!(mask & (1u << i))) continue;
         Drive d; d.letter = (wchar_t)(L'A' + i);
         wchar_t root[] = {d.letter, L':', L'\\', 0};
         d.type = GetDriveTypeW(root);
-        if (d.type != DRIVE_FIXED && d.type != DRIVE_REMOVABLE && d.type != DRIVE_REMOTE) continue;
+        if (d.type != DRIVE_FIXED && d.type != DRIVE_REMOVABLE && !(remote && d.type == DRIVE_REMOTE)) continue;
         wchar_t vn[MAX_PATH + 1] = {}, fs[MAX_PATH + 1] = {};
-        if (d.type != DRIVE_REMOTE || true) GetVolumeInformationW(root, vn, MAX_PATH, nullptr, nullptr, nullptr, fs, MAX_PATH);
+        GetVolumeInformationW(root, vn, MAX_PATH, nullptr, nullptr, nullptr, fs, MAX_PATH);
         d.label = vn; d.fs = fs;
         ULARGE_INTEGER a{}, t{}, f{};
         if (GetDiskFreeSpaceExW(root, &a, &t, &f)) { d.total = t.QuadPart; d.freeBytes = f.QuadPart; }
         if (d.total == 0) continue;
         drives.push_back(d);
     }
+    return drives;
+}
+
+// Local drives answer at once. A network drive whose server is gone can take half a minute: those are asked in the background.
+void App::EnumDrives() { drives = ReadDrives(false); DrivesLater(); }
+
+void App::DrivesLater() {
+    if (demoMode) return;
+    std::thread([h = hwnd, turn = ++drivesAsked] {
+        SetThreadErrorMode(SEM_FAILCRITICALERRORS, nullptr);
+        try {
+            auto found = std::make_unique<std::vector<Drive>>(ReadDrives(true));
+            if (PostMessageW(h, WM_DRIVES, (WPARAM)turn, (LPARAM)found.get())) (void)found.release();
+        } catch (...) {}  // out of memory: the known drives stay on show
+    }).detach();
 }
 
 void App::CancelWork() {
@@ -499,7 +562,7 @@ void App::CancelWork() {
 }
 
 void App::RefreshDisks() {
-    if (demoMode || testRun || perfMode || !shotPath.empty()) return;
+    if (demoMode || (!liveRun && (testRun || perfMode)) || !shotPath.empty()) return;
     OnDiskRefresh();
     std::vector<std::wstring> roots, space;
     if (model) for (auto& v : model->vols) roots.push_back(v.root);
@@ -619,11 +682,12 @@ bool App::ApplyChange(const DiskChange& c) {
 // Its size changed, and so did every folder above it: all of them need a new place in the Files list.
 void App::MarkMoved(uint32_t node) {
     for (uint32_t p = node; p != NONE && p != 0 && !(model->n[p].flags & NF_VOLROOT); p = model->n[p].parent)
-        if (model->Live(p) && !(model->n[p].flags & NF_MOVED)) { model->n[p].flags |= NF_MOVED; filesAdded.push_back(p); }
+        if (model->Live(p) && !(model->n[p].flags & NF_MOVED)) { WT_CHANGES_TREE; model->n[p].flags |= NF_MOVED; filesAdded.push_back(p); }
 }
 
 void App::BumpMap(bool now) {
     // the other maps are laid out as a whole: background changes redraw them at most every 1.5 s
+    mapNow |= now;
     if (now || NowSec() - mapBumpAt >= 1.5) { modelVer++; mapBumpAt = NowSec(); KillTimer(hwnd, 4); }
     else SetTimer(hwnd, 4, 1500, nullptr);
 }
@@ -647,6 +711,7 @@ void App::MoveSelection() {
 }
 
 void App::RefreshRows() {
+    if (hover != NONE && (hover >= model->n.size() || !model->Live(hover))) hover = NONE;
     uint32_t top = NONE;  // keep the same line at the top of the list
     if (treeTop > 0) for (size_t i = treeTop; i < rows.size(); i++) if (model->Live(rows[i].node)) { top = rows[i].node; break; }
     BuildRows();
@@ -674,7 +739,10 @@ void App::OnDiskRefresh() {
     }
     // While anything reads or replaces the model the changes wait; they are applied to the new one afterwards.
     const bool waiting = !changes.empty() || !diskChanges.rescanRoots.empty();
-    if (building || !filesDone.load() || filterActive) { if (waiting || building) SetTimer(hwnd, 3, 60, nullptr); Invalidate(); return; }
+    // what is finished is collected here: in another view nobody else would, and the changes would wait for ever
+    fr.Collect();
+    if (mapJob.done && mapJob.th.joinable()) mapJob.th.join();
+    if (building || !filesDone.load() || filterActive || fr.Busy() || mapJob.th.joinable()) { if (waiting || building) SetTimer(hwnd, 3, 60, nullptr); Invalidate(); return; }
     if (model) {
         for (auto& s : diskChanges.spaces) for (auto& v : model->vols) {
             if (_wcsicmp(v.root.c_str(), s.root.c_str()) == 0 || (s.root.size() == 3 && v.root.size() >= 3 && _wcsnicmp(v.root.c_str(), s.root.c_str(), 3) == 0)) {
@@ -683,9 +751,10 @@ void App::OnDiskRefresh() {
         }
         diskChanges.spaces.clear();
         if (!changes.empty() && jobs.empty()) {
-            StopSearch();
+            StopSearch(); HaltMaps();
             if (filesThread.joinable()) filesThread.join();
             bool changed = false;
+            const Look look = TakeLook();
             size_t processed = 0;
             const double until = NowSec() + .020;
             changeDirNode = NONE; changeKids.clear(); changeKidsReady = false;
@@ -695,6 +764,7 @@ void App::OnDiskRefresh() {
             }
             changes.erase(changes.begin(), changes.begin() + processed);
             if (changed) {
+                KeepLook(look);
                 BumpMap(false);
                 MoveSelection();
                 RefreshRows(); PruneFiles(false); SyncFilesSoon();
@@ -734,7 +804,21 @@ void App::StartScan(const std::wstring& targetIn) {
     if (demoMode) return;
     std::wstring target = targetIn;
     if (target.size() == 2 && target[1] == L':') target += L'\\';
-    for (auto& j : jobs) if (_wcsicmp(j->target.c_str(), target.c_str()) == 0) return;
+    while (target.size() > 3 && target.back() == L'\\') target.pop_back();
+    if (model) for (auto& v : model->vols) {  // inside a drive that is already here: show it there, not as a second copy
+        if (_wcsicmp(v.root.c_str(), target.c_str()) == 0 || !Under(target, v.root) || !model->Live(v.node)) continue;
+        if (const uint32_t at = FindExact(target); at != NONE) { flyPath.clear(); Reveal(at, true); return; }
+        if (missing == target) {  // the drive was read again for it once already
+            flyPath.clear(); missing.clear();
+            status = T(L"Этой папки нет в индексе (ссылка или нет доступа): ", L"This folder is not in the index (a link or no access): ") + target;
+            Invalidate(); return;
+        }
+        missing = target;
+        if (flyPath.empty()) flyPath = target;
+        target = v.root;
+        break;
+    }
+    for (auto& j : jobs) if (!j->cancel.load() && _wcsicmp(j->target.c_str(), target.c_str()) == 0) return;
     auto j = std::make_unique<Job>();
     j->target = target;
     j->t0 = NowSec();
@@ -742,7 +826,7 @@ void App::StartScan(const std::wstring& targetIn) {
     HWND h = hwnd;
     j->th = std::thread([jp, h] {
         Sleep(20);  // the disk watch for this target starts first
-        jp->res = ScanTarget(jp->target, false, &jp->prog, &jp->note, 0, &jp->cancel);
+        try { jp->res = ScanTarget(jp->target, false, &jp->prog, &jp->note, 0, &jp->cancel); } catch (...) { jp->res.reset(); }  // out of memory
         if (jp->res) for (auto& n : jp->res->nodes) {
             if (jp->cancel.load()) break;
             jp->liveCount += (n.flags & NF_LIVE) != 0;
@@ -772,7 +856,7 @@ void App::OnScanDone() {
             for (auto& s : pendingScans) if (_wcsicmp(s->root.c_str(), r->root.c_str()) == 0) { s = r; replaced = true; }
             if (!replaced) pendingScans.push_back(r);
             any = true;
-        }
+        } else if (!j->cancel.load()) status = T(L"Не удалось прочитать (нет доступа, диск отключён или мало памяти): ", L"Could not read (no access, drive gone or not enough memory): ") + j->target;
         jobs.erase(jobs.begin() + i);
     }
     if (jobs.empty()) KillTimer(hwnd, 1);
@@ -790,20 +874,26 @@ void App::RequestBuild() {
     pendingScans.clear();
     const Model* old = model.get();  // read-only while building: the UI defers its own changes
     HWND h = hwnd;
-    std::thread([fresh = std::move(fresh), old, h, cancel]() mutable {
+    std::thread([fresh = std::move(fresh), old, h, cancel]() mutable { try {
+        WT_READS_TREE;
         std::vector<std::shared_ptr<VolScan>> all;
         if (old)
             for (int v = 0; v < (int)old->vols.size(); v++) {
                 if (cancel->load()) break;
                 bool replaced = false;
-                for (auto& f : fresh) if (_wcsicmp(f->root.c_str(), old->vols[v].root.c_str()) == 0) replaced = true;
+                for (auto& f : fresh) if (Under(old->vols[v].root, f->root)) replaced = true;  // the same one, or a folder of a drive read whole now
                 if (!replaced) { auto s = ExtractScan(*old, v, cancel.get()); if (s) all.push_back(std::move(s)); }
             }
         for (auto& f : fresh) all.push_back(std::move(f));
         fresh.clear();
+        {   // a folder read together with its whole drive is already in it
+            std::vector<std::shared_ptr<VolScan>> outer;
+            for (auto& s : all) if (std::none_of(all.begin(), all.end(), [&](const auto& o) { return o != s && o->root.size() < s->root.size() && Under(s->root, o->root); })) outer.push_back(s);
+            all = std::move(outer);
+        }
         auto m = cancel->load() ? nullptr : BuildModel(std::move(all), cancel.get());
         PostMessageW(h, WM_MODELREADY, 0, (LPARAM)m.release());
-    }).detach();
+    } catch (...) { PostMessageW(h, WM_MODELREADY, 1, 0); } }).detach();  // out of memory: the old index stays
 }
 
 uint32_t App::FindByPath(const std::wstring& p) const {
@@ -842,7 +932,7 @@ void App::OnModel(Model* nm) {
     if (!nm || (buildCancel && buildCancel->load())) {
         building = false;
         pendingModel.reset();
-        if (pendingBuild && !pendingScans.empty()) { pendingBuild = false; RequestBuild(); }
+        if (pendingBuild && (model || !pendingScans.empty())) { pendingBuild = false; RequestBuild(); }
         SetTimer(hwnd, 3, 30, nullptr);
         Invalidate();
         return;
@@ -854,47 +944,68 @@ void App::OnModel(Model* nm) {
         SetTimer(hwnd, 3, 30, nullptr);
         return;
     }
+    const bool automatic = sel != NONE && sel == autoSel;
+    btns.clear(); crumbChain.clear();  // they name items of the old model
     std::wstring selPath = (model && sel != NONE) ? model->Path(sel) : L"";
     std::vector<std::wstring> expPaths;
-    if (model)
-        for (auto& r : rows) if (expanded[r.node]) expPaths.push_back(model->Path(r.node));
+    if (model && !(automatic && model->vols.size() == 1))  // the first drive was opened by the program: with the others it closes again
+        for (uint32_t i = 1; i < expanded.size(); i++) if (expanded[i] && model->Live(i) && model->IsDir(i)) expPaths.push_back(model->Path(i));  // also those inside closed folders
     std::vector<std::wstring> pickedPaths;
     if (model && picked.size() <= 5000) for (uint32_t i : picked) if (model->Live(i)) pickedPaths.push_back(model->Path(i));
     const std::wstring topPath = model && treeTop > 0 && treeTop < (int)rows.size() ? model->Path(rows[treeTop].node) : L"";
+    Look look = TakeLook();
+    auto pathOf = [&](uint32_t i) { return model && i != NONE && i != 0 && i < model->n.size() ? model->Path(i) : std::wstring(); };
+    const uint32_t rootWas = model ? BubbleRoot() : NONE;
+    const std::wstring rootPath = pathOf(rootWas), cityPath = pathOf(city.root), starPath = pathOf(fr.top);
     if (filesThread.joinable()) filesThread.join();  // it reads the old model
-    StopSearch();
+    StopSearch(); HaltMaps(); mapJob.done = false;
     doneQuery.clear();
+    {   // giving gigabytes back takes a while: not on the window thread
+        std::shared_ptr<Model> old(std::move(model));
+        if (old) try { std::thread([old]() mutable { old.reset(); }).detach(); } catch (const std::system_error&) {}
+    }
     model = std::move(incoming);
     picked.clear(); selectionAnchor = NONE;
     modelGen++; modelVer++;
     expanded.assign(model->n.size(), 0);
-    for (auto& p : expPaths) { uint32_t i = FindByPath(p); if (i != NONE) expanded[i] = 1; }
-    for (auto& v : model->vols) if (model->vols.size() == 1 || expPaths.empty()) expanded[v.node] = 1;
+    for (auto& p : expPaths) { uint32_t i = FindExact(p); if (i != NONE) expanded[i] = 1; }
+    if (expPaths.empty() && model->vols.size() == 1) expanded[model->vols[0].node] = 1;
     filesAdded.clear(); filesDirty = false; filesBuilt = false; searchInterrupted = false;
-    sel = FindByPath(selPath);
-    if (sel == NONE && !model->vols.empty()) sel = model->vols[0].node;
+    // until the user picks something, the whole computer is shown, not the drive that happened to be read first
+    sel = automatic ? NONE : FindByPath(selPath);
+    autoSel = NONE;
+    if (sel == NONE && !model->vols.empty()) autoSel = sel = model->vols.size() > 1 ? 0 : model->vols[0].node;
     for (auto& p : pickedPaths) { uint32_t i = FindExact(p); if (i != NONE) picked.insert(i); }
     hover = NONE;
     BuildRows();
     if (uint32_t t = topPath.empty() ? NONE : FindExact(topPath); t != NONE) if (int r = RowOf(t); r >= 0) treeTop = r;
     allFiles.clear(); fileRows.clear(); allMask.clear();
-    if (testRun || perfMode) { BuildAllFiles(); if (leftTab == 1) ApplyFilter(); }
+    if ((testRun || perfMode) && !liveRun) { BuildAllFiles(); if (leftTab == 1) ApplyFilter(); }
     else PrepareFilesAsync();
     uint32_t br = BubbleRoot();
     if (bub.root != br) bub.Reset(br); else bub.packs.clear();
     sv.Reset(br);  // focus ids belong to the old model
-    for (ZoomMap* z : {(ZoomMap*)&lt, (ZoomMap*)&gal, (ZoomMap*)&glass, (ZoomMap*)&graph}) { if (z->root != br) z->Reset(br); else { z->ForgetAll(); z->focus = br; } }
+    for (ZoomMap* z : {(ZoomMap*)&lt, (ZoomMap*)&gal, (ZoomMap*)&glass, (ZoomMap*)&graph, (ZoomMap*)&fr}) { if (z->root != br) z->Reset(br); else { z->ForgetAll(); z->focus = br; } }
     sv.arcs.clear(); sv.rects.clear(); sv.hits.clear(); sv.labels.clear();
     tm.builtVersion = ~0ull;
     tm.rects.clear(); tm.inst.clear(); tm.root = NONE;          // old indices must never be hit-tested
     bub.drawn.clear(); bub.labels.clear(); bub.inst.clear();
-    lt.ClearFrame(); gal.ClearFrame(); glass.ClearFrame(); graph.ClearFrame(); legendVer = ~0ull;
+    lt.ClearFrame(); gal.ClearFrame(); glass.ClearFrame(); graph.ClearFrame(); fr.ClearFrame(); legendVer = ~0ull;
     city.bombs.clear(); city.debris.clear(); city.sinking.clear(); city.boxes.clear(); city.statics.clear();
     city.builtVersion = ~0ull; city.staticDirty = true; cityLabelOrder.clear();
+    if (rootWas != NONE && (rootWas == 0) == (br == 0) && rootPath == pathOf(br)) {  // the same drives read again: everything stays where the user left it
+        look.node = look.path.empty() ? NONE : FindByPath(look.path);
+        if (look.node != NONE && look.node != br) {
+            if (FindExact(look.path) == look.node) { if (view == 3 || view == 4) sv.ZoomTo(*model, look.node), sv.v0 = sv.t0, sv.v1 = sv.t1, sv.vd = sv.td; else KeepLook(look); }
+            else FlyMap(look.node);
+        }
+        if (!starPath.empty()) if (const uint32_t t = FindExact(starPath); t != NONE) fr.top = t;
+        if (!cityPath.empty()) if (const uint32_t t = FindExact(cityPath); t != NONE) city.root = t;
+    }
     hiExt = NONE; typeSel = -1;
     if (firstModelTime == 0) firstModelTime = NowSec() - startTime;
     if (jobs.empty() && !pendingBuild && allReady == 0) allReady = NowSec() - startTime;
-    if (perfMode && jobs.empty() && !pendingBuild) { RunPerf(); return; }
+    if (perfMode && !testRun && jobs.empty() && !pendingBuild) { RunPerf(); return; }
     if (uiTest && jobs.empty() && !pendingBuild) { RunUiTest(); return; }
     if (!promoPath.empty() && jobs.empty() && !pendingBuild) { building = false; RunPromo(); return; }
     if (!delTestRoot.empty() && jobs.empty() && !pendingBuild) { RunDelTest(); return; }
@@ -919,6 +1030,8 @@ uint32_t App::BubbleRoot() const {
 uint32_t App::MapRoot() const {
     if (!model || model->vols.empty()) return NONE;
     if (sel != NONE) { int v = model->VolumeOf(sel); if (v >= 0) return model->vols[v].node; }
+    if (model->vols.size() > 1) return 0;  // nothing chosen, or the whole computer: all the drives together
+    for (auto& v : model->vols) if (model->Live(v.node)) return v.node;
     return model->vols[0].node;
 }
 
@@ -1006,7 +1119,7 @@ void App::EnsureVisible(int r) {
 
 void App::Reveal(uint32_t node, bool fly) {
     if (!model || node == NONE) return;
-    picked.clear(); selectionAnchor = node;
+    picked.clear(); selectionAnchor = node; status.clear();
     bool changed = false;
     for (uint32_t p = model->n[node].parent; p != NONE && p != 0; p = model->n[p].parent) {
         if (!expanded[p]) { expanded[p] = 1; changed = true; }
@@ -1042,7 +1155,7 @@ void App::SelectRow(int r) {
 void App::SelectRange(int r, bool extend, bool toggle) {
     const int count = leftTab == 0 ? (int)rows.size() : (int)fileRows.size();
     if (!count || !model) return;
-    r = std::clamp(r, 0, count - 1);
+    r = std::clamp(r, 0, count - 1); status.clear();
     auto nodeAt = [&](int i) { return leftTab == 0 ? rows[i].node : fileRows[i]; };
     const uint32_t target = nodeAt(r);
     if (extend) {
@@ -1136,25 +1249,26 @@ void App::BuildAllFiles() {
     if (!readyFiles.empty() && readyFilesGen == modelGen) { allFiles.swap(readyFiles); readyFiles.clear(); PruneFiles(); return; }
     allFiles.clear();
     if (!model) return;
-    if (testRun || perfMode) allFiles = SortedFiles(*model);
+    if ((testRun || perfMode) && !liveRun) allFiles = SortedFiles(*model);
     else PrepareFilesAsync();
 }
 
 void App::PrepareFilesAsync() {
     if (!filesDone.load()) return;
     if (filesThread.joinable()) filesThread.join();
-    if (!model || perfMode) return;
+    if (!model || (perfMode && !liveRun)) return;
     const Model* m = model.get();
     uint64_t gen = ++filesGeneration;
     filesModelGeneration = modelGen;
     HWND h = hwnd;
     filesDone = false; filesCancel = false;
     filesThread = std::thread([this, m, gen, h] {
-        auto v = SortedFiles(*m, &filesCancel);
-        if (!filesCancel.load()) BuildMasks(*m, v, pendingMask, nullptr, 0, &filesCancel);
-        auto* p = new std::pair<uint64_t, std::vector<uint32_t>>(gen, std::move(v));
+        std::vector<uint32_t> v;
+        try { WT_READS_TREE; v = SortedFiles(*m, &filesCancel); pendingRows = v; if (!filesCancel.load()) BuildMasks(*m, v, pendingMask, nullptr, 0, &filesCancel); }
+        catch (...) { std::vector<uint64_t>().swap(pendingMask); }  // out of memory: the search does without
+        auto* p = new (std::nothrow) std::pair<uint64_t, std::vector<uint32_t>>(gen, std::move(v));
         filesDone = true;
-        PostMessageW(h, WM_FILESREADY, 0, (LPARAM)p);
+        if (p && !PostMessageW(h, WM_FILESREADY, 0, (LPARAM)p)) delete p;
     });
 }
 
@@ -1164,7 +1278,71 @@ void App::OnFilesReady(std::pair<uint64_t, std::vector<uint32_t>>* p) {
     if (filesThread.joinable()) filesThread.join();
     if (filesCancel.load()) return;
     filesBuilt = true;
-    if (allFiles.empty()) { StopSearch(); allMask.clear(); allFiles.swap(p->second); if (pendingMask.size() == allFiles.size()) allMask.swap(pendingMask); searchInterrupted = false; PruneFiles(); if (filter.empty()) fileRows = allFiles; else ApplyFilter(); Invalidate(); }
+    if (allFiles.empty()) { StopSearch(); allMask.clear(); allFiles.swap(p->second); if (pendingMask.size() == allFiles.size()) allMask.swap(pendingMask); searchInterrupted = false; if (filesDirty || !filesAdded.empty()) PruneFiles(); if (!filter.empty()) ApplyFilter(); else if (pendingRows.size() == allFiles.size()) fileRows.swap(pendingRows); else fileRows = allFiles; Invalidate(); }
+    std::vector<uint32_t>().swap(pendingRows);
+}
+
+void App::HaltMaps() {
+    fr.Halt();
+    if (!mapJob.th.joinable()) return;
+    mapJob.quit = true; mapJob.th.join(); mapJob.done = false;
+}
+
+void App::StartMap(uint32_t root) {
+    MapJob& j = mapJob;
+    j.quit = false; j.done = false; j.view = view; j.ver = modelVer;
+    mapNow = false;
+    auto run = [&j, m = model.get(), root, r = rcMap] {
+        {
+            WT_READS_TREE;
+            j.tm.quit = &j.quit;
+            if (j.view == 5) {
+                j.city.Build(*m, root, &j.quit);
+                j.order.clear();
+                if (!j.quit) for (int i = 0; i < (int)j.city.boxes.size(); i++) j.order.push_back(i);
+                auto area = [&](int i) { const BoxInst& b = j.city.boxes[i].b; return (b.x1 - b.x0) * (b.y1 - b.y0); };
+                const size_t keep = std::min<size_t>(4000, j.order.size());
+                std::partial_sort(j.order.begin(), j.order.begin() + keep, j.order.end(), [&](int a, int b) { return area(a) != area(b) ? area(a) > area(b) : a < b; });
+                j.order.resize(keep);
+            } else j.tm.Build(*m, root, r.left, r.top, r.right, r.bottom);
+        }
+        j.done = true;
+    };
+    if (Sync()) { run(); return; }
+    try { j.th = std::thread(run); } catch (const std::system_error&) { run(); }
+}
+
+bool App::MapReady(uint32_t root) {
+    MapJob& j = mapJob;
+    const bool city3d = view == 5;
+    auto wrong = [&] { return j.view != view || (city3d ? j.city.root != root : j.tm.root != root || j.tm.bx0 != rcMap.left || j.tm.by0 != rcMap.top || j.tm.bx1 != rcMap.right || j.tm.by1 != rcMap.bottom); };
+    auto take = [&] {
+        if (!j.done) return;
+        if (j.th.joinable()) j.th.join();
+        j.done = false;
+        if (j.quit || wrong()) return;
+        mapBuiltAt = NowSec();
+        if (city3d) {
+            const bool first = city.root != root;
+            city.Take(j.city); city.builtVersion = j.ver;
+            if (first) { city.ResetCamera(); city.yaw = city.gyaw; city.pitch = city.gpitch; city.dist = city.gdist; city.tx = city.gtx; city.ty = city.gty; city.tz = city.gtz; }
+            cityLabelOrder.swap(j.order);
+        } else {
+            std::swap(tm.rects, j.tm.rects); std::swap(tm.inst, j.tm.inst);
+            tm.root = j.tm.root; tm.bx0 = j.tm.bx0; tm.by0 = j.tm.by0; tm.bx1 = j.tm.bx1; tm.by1 = j.tm.by1; tm.buildMs = j.tm.buildMs; tm.builtVersion = j.ver;
+        }
+    };
+    if (city3d && (!city.bombs.empty() || !city.debris.empty())) return true;  // not under a falling bomb
+    take();
+    const bool other = city3d ? city.root != root : tm.root != root || tm.bx0 != rcMap.left || tm.by0 != rcMap.top || tm.bx1 != rcMap.right || tm.by1 != rcMap.bottom;
+    if (!other && (city3d ? city.builtVersion : tm.builtVersion) == modelVer) return true;
+    if (j.th.joinable()) return false;
+    // a busy disk: the bigger the map, the rarer it is laid out again for small changes, at most a tenth of the time
+    const double wait = mapBuiltAt + (city3d ? city.buildMs : tm.buildMs) * 0.01 - NowSec();
+    if (!other && !mapNow && wait > 0 && !Sync()) { SetTimer(hwnd, 5, (UINT)(wait * 1000) + 20, nullptr); return true; }
+    StartMap(root);
+    if (!j.th.joinable()) take();
+    return !j.th.joinable();
 }
 
 void App::StopSearch() {
@@ -1199,13 +1377,19 @@ void App::ApplyFilter() {
     const Model* m = model.get();
     HWND h = hwnd;
     searchThread = std::thread([this, q = std::move(q), m, myGen, inc, h] {
+        WT_READS_TREE;
+        try {
         std::vector<uint32_t> res;
         const std::vector<uint32_t>& src = inc ? searchSrc : allFiles;
-        if (!inc && allMask.size() != allFiles.size() && !BuildMasks(*m, allFiles, allMask, &searchGen, myGen)) return;
-        bool ok = RunSearch(*m, src.data(), src.size(), q, searchGen, myGen, res, inc ? nullptr : allMask.data());
-        if (!ok) return;
+        const bool ok = (inc || allMask.size() == allFiles.size() || BuildMasks(*m, allFiles, allMask, &searchGen, myGen)) &&
+                        RunSearch(*m, src.data(), src.size(), q, searchGen, myGen, res, inc ? nullptr : allMask.data());
+        if (!ok) { if (searchGen.load() != myGen) return; res.clear(); }  // outrun by a newer search, or out of memory
         { std::lock_guard<std::mutex> lk(searchMu); searchOut.swap(res); searchOutGen = myGen; }
         PostMessageW(h, WM_SEARCHDONE, 0, 0);
+        } catch (...) {  // out of memory: an empty answer instead of an endless search
+            { std::lock_guard<std::mutex> lk(searchMu); searchOut.clear(); searchOutGen = myGen; }
+            PostMessageW(h, WM_SEARCHDONE, 0, 0);
+        }
     });
 }
 
@@ -1300,7 +1484,7 @@ void App::CopyPath(uint32_t node) {
     if (!OpenClipboard(hwnd)) return;
     EmptyClipboard();
     HGLOBAL hg = GlobalAlloc(GMEM_MOVEABLE, (p.size() + 1) * 2);
-    if (hg) { memcpy(GlobalLock(hg), p.c_str(), (p.size() + 1) * 2); GlobalUnlock(hg); SetClipboardData(CF_UNICODETEXT, hg); }
+    if (void* to = hg ? GlobalLock(hg) : nullptr) { memcpy(to, p.c_str(), (p.size() + 1) * 2); GlobalUnlock(hg); if (!SetClipboardData(CF_UNICODETEXT, hg)) GlobalFree(hg); }
     CloseClipboard();
     status = T(L"Путь скопирован: ", L"Path copied: ") + p;
     Invalidate();
@@ -1351,21 +1535,24 @@ void App::ContextMenu(uint32_t node, POINT pt) {
     AppendMenuW(menu, MF_STRING, 4, T(L"Удалить в корзину\tDel", L"Move to Recycle Bin\tDel"));
     AppendMenuW(menu, MF_STRING, 5, T(L"Удалить навсегда (быстро)\tShift+Del", L"Delete permanently (fast)\tShift+Del"));
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    // Explorer's own menu loads the shell extensions of other programs into this process: only when it is really opened.
     ComPtr<IContextMenu> cm;
     PIDLIST_ABSOLUTE pidl = nullptr;
     bool shell = false;
-    if (!(model->n[node].flags & NF_VOLROOT) && SUCCEEDED(SHParseDisplayName(path.c_str(), nullptr, &pidl, 0, nullptr))) {
-        ComPtr<IShellFolder> parent; PCUITEMID_CHILD child;
-        if (SUCCEEDED(SHBindToParent(pidl, IID_PPV_ARGS(&parent), &child)) &&
-            SUCCEEDED(parent->GetUIObjectOf(hwnd, 1, &child, IID_IContextMenu, nullptr, (void**)cm.GetAddressOf()))) {
-            HMENU sub = CreatePopupMenu();
-            if (SUCCEEDED(cm->QueryContextMenu(sub, 0, 100, 0x7FFF, CMF_NORMAL))) {
-                AppendMenuW(menu, MF_POPUP, (UINT_PTR)sub, T(L"Меню проводника", L"Explorer menu"));
+    shellSub = nullptr;
+    if (!(model->n[node].flags & NF_VOLROOT)) {
+        shellSub = CreatePopupMenu();
+        AppendMenuW(menu, MF_POPUP, (UINT_PTR)shellSub, T(L"Меню проводника", L"Explorer menu"));
+        fillShellSub = [&, sub = shellSub] {
+            ComPtr<IShellFolder> parent; PCUITEMID_CHILD child;
+            if (SUCCEEDED(SHParseDisplayName(path.c_str(), nullptr, &pidl, 0, nullptr)) && SUCCEEDED(SHBindToParent(pidl, IID_PPV_ARGS(&parent), &child)) &&
+                SUCCEEDED(parent->GetUIObjectOf(hwnd, 1, &child, IID_IContextMenu, nullptr, (void**)cm.GetAddressOf())) && SUCCEEDED(cm->QueryContextMenu(sub, 0, 100, 0x7FFF, CMF_NORMAL))) {
                 shell = true;
+                cm->QueryInterface(IID_PPV_ARGS(&cm2));
+                cm->QueryInterface(IID_PPV_ARGS(&cm3));
             }
-            cm->QueryInterface(IID_PPV_ARGS(&cm2));
-            cm->QueryInterface(IID_PPV_ARGS(&cm3));
-        }
+            if (GetMenuItemCount(sub) <= 0) AppendMenuW(sub, MF_STRING | MF_GRAYED, 0, T(L"Недоступно", L"Not available"));
+        };
     }
     // The list may change while the menu is open: remember what was selected, not where the cursor is.
     std::vector<std::wstring> chosen;
@@ -1385,6 +1572,7 @@ void App::ContextMenu(uint32_t node, POINT pt) {
             cmd = 0;
         }
     }
+    shellSub = nullptr; fillShellSub = nullptr;
     if (cm2) { cm2->Release(); cm2 = nullptr; }
     if (cm3) { cm3->Release(); cm3 = nullptr; }
     if (pidl) CoTaskMemFree(pidl);
@@ -1432,7 +1620,7 @@ void App::DeletePaths(const std::vector<std::wstring>& wanted, bool permanent) {
     }
     msg += std::wstring(L"\n\n") + ask;
     bool autoYes = paths.size() == 1 && testRun && !delTestRoot.empty() && _wcsnicmp(paths[0].c_str(), delTestRoot.c_str(), delTestRoot.size()) == 0;
-    if (!autoYes && MessageBoxW(hwnd, msg.c_str(), T(L"WarpTree: удаление", L"WarpTree: delete"), MB_YESNO | (permanent ? MB_ICONWARNING | MB_DEFBUTTON2 : MB_ICONQUESTION)) != IDYES) return;
+    if (!autoYes && MessageBoxW(hwnd, msg.c_str(), T(L"WarpTree: удаление", L"WarpTree: delete"), MB_YESNO | (permanent ? MB_ICONWARNING | MB_DEFBUTTON2 : MB_ICONQUESTION)) != IDYES) { deleteStarted = false; return; }  // an earlier delete may have begun behind the question
     deleteQueue.emplace_back(std::move(paths), permanent);
     if (building || !filesDone.load() || pendingDeletes) {
         status = pendingDeletes ? T(L"Удалю сразу после текущего удаления", L"Will delete right after the current one") : T(L"Удалю сразу, как достроится индекс", L"Will delete as soon as the index is ready");
@@ -1481,15 +1669,20 @@ static void DeleteTree(const std::wstring& top, DelResult& r) {
     for (size_t k = dirs.size(); k-- > 0;) erase(dirs[k], true, r.failed == 0);
 }
 
+static bool OddName(const std::wstring& path) {  // a part ending in a space or a dot
+    for (size_t i = 1; i <= path.size(); i++) if ((i == path.size() || path[i] == L'\\') && (path[i - 1] == L' ' || path[i - 1] == L'.')) return true;
+    return false;
+}
+
 void App::StartDelete(const std::vector<std::wstring>& paths, bool permanent) {
     auto res = std::make_unique<DelResult>();
     res->modelGen = modelGen; res->permanent = permanent;
-    StopSearch();
+    StopSearch(); HaltMaps();
     if (filesThread.joinable()) filesThread.join();
     for (auto& p : paths) {
         const uint32_t i = FindExact(p);
         if (i == NONE || i == 0 || (model->n[i].flags & (NF_VOLROOT | NF_PENDING))) continue;
-        model->n[i].flags |= NF_PENDING;
+        WT_CHANGES_TREE; model->n[i].flags |= NF_PENDING;
         res->items.push_back({i, p, model->n[i].alloc});
         res->objects += model->IsDir(i) ? (size_t)model->n[i].files + model->n[i].folders + 1 : 1;
     }
@@ -1500,7 +1693,7 @@ void App::StartDelete(const std::vector<std::wstring>& paths, bool permanent) {
     BumpMap(true);
     HWND h = hwnd;
     auto finish = [h](std::unique_ptr<DelResult> r, double t0) {
-        for (auto& it : r->items) it.ok = Gone(LongPath(it.path));
+        try { for (auto& it : r->items) it.ok = Gone(LongPath(it.path)); } catch (...) {}  // out of memory: not told as deleted
         r->seconds = NowSec() - t0;
         auto* raw = r.release();
         if (!PostMessageW(h, WM_DELDONE, 0, (LPARAM)raw)) delete raw;
@@ -1509,6 +1702,7 @@ void App::StartDelete(const std::vector<std::wstring>& paths, bool permanent) {
         // one shell operation for the whole selection: one undo step and no pause between items
         std::thread([res = std::move(res), h, finish]() mutable {
             double t0 = NowSec();
+            try {
             CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
             {
                 ComPtr<IFileOperation> op;
@@ -1517,6 +1711,7 @@ void App::StartDelete(const std::vector<std::wstring>& paths, bool permanent) {
                     op->SetOperationFlags(FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_WANTNUKEWARNING | FOFX_RECYCLEONDELETE);
                     bool any = false;
                     for (auto& i : res->items) {
+                        if (OddName(i.path)) continue;  // the shell would trim the name and could take its neighbour
                         ComPtr<IShellItem> it;
                         if (SUCCEEDED(SHCreateItemFromParsingName(i.path.c_str(), nullptr, IID_PPV_ARGS(&it))) && SUCCEEDED(op->DeleteItem(it.Get(), nullptr))) any = true;
                     }
@@ -1527,11 +1722,12 @@ void App::StartDelete(const std::vector<std::wstring>& paths, bool permanent) {
             for (auto& i : res->items) {
                 const std::wstring lp = LongPath(i.path);
                 if (Gone(lp)) continue;
-                DWORD e = i.path.size() >= MAX_PATH ? ERROR_FILENAME_EXCED_RANGE : ERROR_CANCELLED;
+                DWORD e = i.path.size() >= MAX_PATH ? ERROR_FILENAME_EXCED_RANGE : OddName(i.path) ? ERROR_INVALID_NAME : ERROR_CANCELLED;
                 HANDLE probe = CreateFileW(lp.c_str(), DELETE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
                 if (probe == INVALID_HANDLE_VALUE) e = GetLastError(); else CloseHandle(probe);
                 NoteFailure(*res, i.path, e);
             }
+            } catch (...) { if (!res->error) res->error = ERROR_NOT_ENOUGH_MEMORY; res->failed++; }
             finish(std::move(res), t0);
         }).detach();
         Invalidate();
@@ -1559,6 +1755,7 @@ void App::StartDelete(const std::vector<std::wstring>& paths, bool permanent) {
     }
     std::thread([res = std::move(res), finish, files = std::move(files), dirs = std::move(dirs)]() mutable {
         double t0 = NowSec();
+        try {
         // The index may be older than the disk: a folder that has become a link since then leads somewhere else.
         // Nothing listed below it may be touched; the link itself is removed as a link.
         std::vector<uint8_t> link(dirs.size(), 0);
@@ -1621,6 +1818,7 @@ void App::StartDelete(const std::vector<std::wstring>& paths, bool permanent) {
             else DeleteTree(dirs[i].path, *res);
         }
         if (res->errorPath.rfind(L"\\\\?\\", 0) == 0) res->errorPath.erase(0, 4);
+        } catch (...) { if (!res->error) res->error = ERROR_NOT_ENOUGH_MEMORY; res->failed++; }  // what is gone is still reported as gone
         finish(std::move(res), t0);
     }).detach();
     Invalidate();
@@ -1635,7 +1833,8 @@ void App::SyncFilesSoon() {
 // The Files list after live changes: dead rows out, new and resized ones to their place by size.
 void App::SyncFiles() {
     if (building) { filesDirty = true; return; }  // the builder reads node flags; a new model is coming anyway
-    StopSearch();                                 // a cancelled search may still be reading the lists
+    if (filesDone.load() && filesThread.joinable()) filesThread.join();
+    StopSearch(); HaltMaps();                     // a cancelled search may still be reading the lists
     filesDirty = false; filesSyncAt = NowSec();
     if (!model || (allFiles.empty() && !filesBuilt)) return;  // not built yet: filesAdded waits for the full pass
     const Model& m = *model;
@@ -1681,6 +1880,7 @@ void App::SyncFiles() {
     std::sort(add.begin(), add.end(), bigger);
     compact(allFiles, masked ? &allMask : nullptr);
     if (!allRows) compact(fileRows, nullptr);
+    if (!filesAdded.empty()) WT_CHANGES_TREE;
     for (uint32_t i : filesAdded) model->n[i].flags &= ~NF_MOVED;
     filesAdded.clear();
     insert(allFiles, masked ? &allMask : nullptr, add);
@@ -1718,15 +1918,22 @@ void App::CityKeys() {
 
 void App::StartUpdateCheck() {
     if (demoMode || testRun || perfMode || !shotPath.empty() || !promoPath.empty()) return;
-    {   // installers left over from an earlier update
+    {   // installers left over from earlier updates
         wchar_t tmp[MAX_PATH]; GetTempPathW(MAX_PATH, tmp);
-        std::wstring dir = std::wstring(tmp) + L"WarpTree-update";
-        WIN32_FIND_DATAW fd; HANDLE fh = FindFirstFileW((dir + L"\\WarpTree-*-Setup-x64.exe").c_str(), &fd);
-        if (fh != INVALID_HANDLE_VALUE) {
-            do DeleteFileW((dir + L"\\" + fd.cFileName).c_str()); while (FindNextFileW(fh, &fd));
-            FindClose(fh);
+        WIN32_FIND_DATAW d; HANDLE dh = FindFirstFileW((std::wstring(tmp) + L"WarpTree-update*").c_str(), &d);
+        if (dh != INVALID_HANDLE_VALUE) {
+            do {
+                if (!(d.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) || (d.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)) continue;
+                const std::wstring dir = std::wstring(tmp) + d.cFileName;
+                WIN32_FIND_DATAW fd; HANDLE fh = FindFirstFileW((dir + L"\\WarpTree-*-Setup-x64.exe").c_str(), &fd);
+                if (fh != INVALID_HANDLE_VALUE) {
+                    do DeleteFileW((dir + L"\\" + fd.cFileName).c_str()); while (FindNextFileW(fh, &fd));
+                    FindClose(fh);
+                }
+                RemoveDirectoryW(dir.c_str());
+            } while (FindNextFileW(dh, &d));
+            FindClose(dh);
         }
-        RemoveDirectoryW(dir.c_str());
     }
     std::wstring ini = IniPath();
     if (GetPrivateProfileIntW(L"update", L"enabled", 1, ini.c_str()) == 0) return;
@@ -1738,8 +1945,10 @@ void App::StartUpdateCheck() {
     WritePrivateProfileStringW(L"update", L"last", b, ini.c_str());
     HWND h = hwnd;
     std::thread([h] {
-        std::wstring v, u;
-        if (CheckForUpdate(v, u)) PostMessageW(h, WM_UPDATEINFO, 0, (LPARAM)new std::pair<std::wstring, std::wstring>(v, u));
+        try {
+            auto info = std::make_unique<UpdateInfo>();
+            if (CheckForUpdate(*info) && PostMessageW(h, WM_UPDATEINFO, 0, (LPARAM)info.get())) (void)info.release();
+        } catch (...) {}  // out of memory: asked again another day
     }).detach();
 }
 
@@ -1751,14 +1960,18 @@ void App::InstallUpdate() {
     updBusy = true;
     Invalidate();
     wchar_t tmp[MAX_PATH]; GetTempPathW(MAX_PATH, tmp);
-    std::wstring dir = std::wstring(tmp) + L"WarpTree-update";
-    CreateDirectoryW(dir.c_str(), nullptr);
+    // a folder nobody could prepare beforehand: this program may be running as administrator
+    GUID id{}; wchar_t name[40] = {}; (void)CoCreateGuid(&id); StringFromGUID2(id, name, 40);
+    std::wstring dir = std::wstring(tmp) + L"WarpTree-update-" + name;
+    if (!CreateDirectoryW(dir.c_str(), nullptr)) { updBusy = false; status = T(L"Не удалось скачать обновление", L"Could not download the update"); Invalidate(); return; }
     std::wstring path = dir + L"\\WarpTree-" + updVersion + L"-Setup-x64.exe";
     std::wstring url = updUrl;
     HWND h = hwnd;
     std::thread([h, url, path] {
-        bool ok = DownloadFile(url, path);
-        PostMessageW(h, WM_UPDATEREADY, ok ? 1 : 0, (LPARAM)new std::wstring(path));
+        bool ok = false;
+        try { ok = DownloadFile(url, path); } catch (...) {}
+        auto* at = new (std::nothrow) std::wstring(path);
+        if (at && !PostMessageW(h, WM_UPDATEREADY, ok ? 1 : 0, (LPARAM)at)) delete at;
     }).detach();
 }
 
@@ -1767,44 +1980,181 @@ void App::PanView(float dx, float dy) {
     case 1: bub.Pan(dx, dy); break;
     case 4: sv.PanPx(dx, rcMap); break;
     case 5: city.PanPx(dx, dy); break;
-    case 6: case 7: case 8: case 9: Zm()->Pan(dx, dy); break;
+    case 6: case 7: case 8: case 9: case 10: Zm()->Pan(dx, dy); break;
     default: break;
     }
     Invalidate();
 }
 
-void App::DrawCrumb(uint32_t node) {
-    crumbChain.clear();
+void App::PathBox(uint32_t node) {
     if (!pathEdit) {
-        pathEdit = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"", WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL,
-                                  0, 0, 100, 24, hwnd, (HMENU)3001, GetModuleHandleW(nullptr), nullptr);
+        pathEdit = CreateWindowExW(0, L"EDIT", L"", WS_CHILD | ES_AUTOHSCROLL, 0, 0, 100, 24, hwnd, (HMENU)3001, GetModuleHandleW(nullptr), nullptr);
         if (!pathEdit) return;
-        SetWindowTheme(pathEdit, L"DarkMode_Explorer", nullptr);
         SendMessageW(pathEdit, EM_LIMITTEXT, 32767, 0);
         oldPathProc = (WNDPROC)SetWindowLongPtrW(pathEdit, GWLP_WNDPROC, (LONG_PTR)PathEditProc);
     }
     if (pathFontScale != S) {
-        HFONT font = CreateFontW(-(int)(14*S), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
-                                 OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Segoe UI");
+        HFONT font = CreateFontW(-(int)(13*S), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+                                 OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, ANTIALIASED_QUALITY, DEFAULT_PITCH, L"Segoe UI");
         SendMessageW(pathEdit, WM_SETFONT, (WPARAM)font, TRUE);
         if (pathFont) DeleteObject(pathFont);
         pathFont = font; pathFontScale = S;
-        SendMessageW(pathEdit, EM_SETMARGINS, EC_LEFTMARGIN | EC_RIGHTMARGIN, MAKELPARAM((int)(6*S), (int)(6*S)));
+        SendMessageW(pathEdit, EM_SETMARGINS, EC_LEFTMARGIN | EC_RIGHTMARGIN, 0);
     }
-    RECT desired{(LONG)(rcMap.left + 8*S), (LONG)(rcMap.top + 6*S), (LONG)(rcMap.right - 8*S), (LONG)(rcMap.top + 30*S)};
+    rcPath = RC(rcMap.left + 8*S, rcMap.top + 6*S, rcMap.right - 8*S, rcMap.top + 32*S);
+    const float high = 17*S, mid = (rcPath.top + rcPath.bottom) / 2;
+    RECT desired{(LONG)(rcPath.left + 28*S), (LONG)(mid - high/2), (LONG)(rcPath.right - 32*S), (LONG)(mid + high/2)};
     RECT current{}; GetWindowRect(pathEdit, &current); MapWindowPoints(nullptr, hwnd, (POINT*)&current, 2);
     if (!EqualRect(&desired, &current)) MoveWindow(pathEdit, desired.left, desired.top, std::max(1L, desired.right-desired.left), std::max(1L, desired.bottom-desired.top), TRUE);
-    if (GetFocus() != pathEdit) {
-        std::wstring path = model && node != NONE && node != 0 ? model->Path(node) : L"";
+    if (!pathEditing) {
+        std::wstring path = model && node != NONE && node != 0 && node < model->n.size() ? model->Path(node) : L"";
         if (shownPath != path) { shownPath = path; SetWindowTextW(pathEdit, path.c_str()); }
     }
 }
 
+// The path bar: every folder on the way is a button, a click beside them turns the bar into a text field.
+void App::DrawCrumb(uint32_t node) {
+    crumbChain.clear();
+    PathBox(node);
+    auto* dc = g.dc();
+    if (!dc || rcPath.right - rcPath.left < 80 * S) return;
+    const bool hot = In(rcPath, mx, my) && !drag;
+    const D2D1_ROUNDED_RECT box{rcPath, 8 * S, 8 * S};
+    dc->FillRoundedRectangle(box, g.Brush(C_PANEL, pathEditing ? 1.f : 0.94f));
+    dc->DrawRoundedRectangle(box, g.Brush(pathEditing ? C_ACC : hot ? 0x3A4354 : C_LINE), pathEditing ? 1.5f * S : 1.f);
+    const float mid = (rcPath.top + rcPath.bottom) / 2, ix = rcPath.left + 10 * S;
+    const bool known = model && node != NONE && node != 0 && node < model->n.size();
+    if (known && !model->IsDir(node)) dc->FillRoundedRectangle(D2D1_ROUNDED_RECT{RC(ix + 1 * S, mid - 6 * S, ix + 10 * S, mid + 6 * S), 2 * S, 2 * S}, g.Brush(FileColor(*model, node)));
+    else {
+        dc->FillRectangle(RC(ix, mid - 5 * S, ix + 5 * S, mid - 3 * S), g.Brush(C_FOLDER));
+        dc->FillRoundedRectangle(D2D1_ROUNDED_RECT{RC(ix, mid - 4 * S, ix + 12 * S, mid + 5 * S), 1.5f * S, 1.5f * S}, g.Brush(C_FOLDER));
+    }
+    if (pathEditing) { btns.push_back({rcPath, B_PATH}); return; }  // nothing under the bar is clicked through it
+    const float x0 = rcPath.left + 26 * S, x1 = rcPath.right - (known ? 34 : 8) * S;
+    if (!known) { Text(g_pcName.load(), RC(x0 + 4 * S, rcPath.top, x1, rcPath.bottom), fL.Get(), C_DIM); btns.push_back({rcPath, B_PATH}); return; }
+    // copy button
+    const D2D1_RECT_F copy = RC(rcPath.right - 29 * S, rcPath.top + 3 * S, rcPath.right - 4 * S, rcPath.bottom - 3 * S);
+    const bool copyHot = In(copy, mx, my) && !drag;
+    if (copyHot) dc->FillRoundedRectangle(D2D1_ROUNDED_RECT{copy, 6 * S, 6 * S}, g.Brush(0x262D3A));
+    const float kx = (copy.left + copy.right) / 2;
+    dc->DrawRoundedRectangle(D2D1_ROUNDED_RECT{RC(kx - 5 * S, mid - 6 * S, kx + 2 * S, mid + 3 * S), 1.5f * S, 1.5f * S}, g.Brush(copyHot ? C_TEXT : C_DIM), 1.2f * S);
+    dc->FillRoundedRectangle(D2D1_ROUNDED_RECT{RC(kx - 2 * S, mid - 3 * S, kx + 5 * S, mid + 6 * S), 1.5f * S, 1.5f * S}, g.Brush(copyHot ? 0x262D3A : C_PANEL));
+    dc->DrawRoundedRectangle(D2D1_ROUNDED_RECT{RC(kx - 2 * S, mid - 3 * S, kx + 5 * S, mid + 6 * S), 1.5f * S, 1.5f * S}, g.Brush(copyHot ? C_TEXT : C_DIM), 1.2f * S);
+    btns.push_back({copy, B_PATHCOPY});
+    for (uint32_t p = node; p != NONE && p != 0; p = model->n[p].parent) { crumbChain.push_back(p); if (model->n[p].flags & NF_VOLROOT) break; }
+    std::reverse(crumbChain.begin(), crumbChain.end());
+    const size_t count = crumbChain.size();
+    const float pad = 6 * S, sep = 12 * S;
+    std::vector<float> wide(count);
+    float total = 0;
+    for (size_t i = 0; i < count; i++) {
+        const auto name = model->Name(crumbChain[i]);
+        DWRITE_TEXT_METRICS q{};
+        if (auto* l = tc.Get(g.dw(), i + 1 == count ? fB.Get() : fL.Get(), name.data(), (UINT32)name.size(), 2000 * S, 20 * S)) l->GetMetrics(&q);
+        wide[i] = std::ceil(q.widthIncludingTrailingWhitespace) + 2 * pad + 1;
+        total += wide[i] + (i ? sep : 0);
+    }
+    // too long: folders in the middle give way to a single "…", the drive and the item itself stay
+    size_t from = count, to = count;
+    const float room = x1 - x0, dots = 14 * S + 2 * pad;
+    if (total > room && count > 2) {
+        from = to = 1; total += dots + sep;
+        while (total > room && to + 1 < count) { total -= wide[to] + sep; to++; }
+    }
+    float x = x0;
+    for (size_t i = 0; i < count; i++) {
+        const bool gap = i == from && to > from;
+        if (gap) i = to - 1;  // the dots lead to the last folder they hide
+        const bool last = !gap && i + 1 == count;
+        const float w = std::min(gap ? dots : wide[i], x1 - x);
+        if (w < 10 * S) break;
+        const D2D1_RECT_F r = RC(x, rcPath.top + 3 * S, x + w, rcPath.bottom - 3 * S);
+        const bool on = In(r, mx, my) && !drag;
+        if (on) dc->FillRoundedRectangle(D2D1_ROUNDED_RECT{r, 6 * S, 6 * S}, g.Brush(0x262D3A));
+        Text(gap ? std::wstring_view(L"…") : model->Name(crumbChain[i]), RC(x + pad, r.top, x + w - pad + 1, r.bottom), last ? fB.Get() : fL.Get(), last || on ? C_TEXT : 0xA3ADBC);
+        btns.push_back({r, 1000 + (int)i});
+        x += w;
+        if (last) break;
+        Text(L"›", RC(x + 3 * S, r.top - 1 * S, x + sep, r.bottom), fL.Get(), 0x566072);
+        x += sep;
+    }
+    btns.push_back({rcPath, B_PATH});
+}
+
 void App::EditPath() {
-    DrawCrumb(sel != NONE ? sel : BubbleRoot());
+    pathEditing = false;
+    PathBox(sel != NONE ? sel : BubbleRoot());
     if (!pathEdit) return;
-    if (!testRun) SetFocus(pathEdit);
+    ShowWindow(pathEdit, SW_SHOWNA);
+    if (!testRun) SetFocus(pathEdit);  // may activate the window first, which hands the focus around: editing starts after that
+    pathEditing = true;
     SendMessageW(pathEdit, EM_SETSEL, 0, -1);
+    Invalidate();
+}
+
+void App::ClosePath() {
+    if (!pathEditing) return;
+    pathEditing = false;
+    if (GetFocus() == pathEdit && !testRun) SetFocus(hwnd);
+    ShowWindow(pathEdit, SW_HIDE);
+    SetWindowTextW(pathEdit, shownPath.c_str());
+    Invalidate();
+}
+
+// ================= keeping the view in place =================
+App::Look App::TakeLook() {
+    Look k;
+    if (!model || rcMap.right <= rcMap.left) return k;
+    const Model& m = *model;
+    const double side = std::min(rcMap.right - rcMap.left, rcMap.bottom - rcMap.top);
+    const float mxx = (rcMap.left + rcMap.right) / 2, myy = (rcMap.top + rcMap.bottom) / 2;
+    if (view == 3 || view == 4) {
+        double a, b; int d;
+        if (sv.focus == NONE || sv.focus == sv.root || !sv.Slice(m, sv.focus, a, b, d) || b - a < 1e-15) return k;
+        k.node = sv.focus; k.x = a; k.r = b - a;
+    } else {
+        ZoomMap* z = view >= 6 && view <= 8 ? Zm() : nullptr;
+        if (view != 1 && !z) return k;
+        if (z ? z->AllInView() : bub.whole) return k;  // everything is in view and stays so, also when one more drive comes
+        const uint32_t root = z ? z->root : bub.root;
+        const double scale = z ? z->camS : bub.camS;
+        uint32_t c = NONE;
+        if (z) c = z->Pick(mxx, myy); else if (int h = bub.HitDrawn(mxx, myy); h >= 0) c = bub.drawn[h].node;
+        if (c == NONE || c >= m.n.size()) c = z ? z->focus : bub.focus;
+        for (; c != NONE && c != root && c < m.n.size(); c = m.n[c].parent) {
+            if (!m.IsDir(c) || !m.Live(c)) continue;
+            double x, y, r;
+            if ((z ? z->WorldOf(m, c, x, y, r) : bub.WorldOf(m, c, x, y, r)) && r * scale > side * 0.3) { k.node = c; k.x = x; k.y = y; k.r = r; break; }
+        }
+    }
+    if (k.node != NONE) k.path = m.Path(k.node);
+    return k;
+}
+
+void App::KeepLook(Look k) {
+    if (!model || k.node == NONE) return;
+    const Model& m = *model;
+    if (k.node >= m.n.size() || !m.Live(k.node)) {  // the folder itself is gone: show the one it was in
+        uint32_t c = k.node < m.n.size() ? k.node : NONE;
+        while (c != NONE && c != 0 && !m.Live(c)) c = m.n[c].parent;
+        if (c == NONE) c = BubbleRoot();
+        if (view == 3 || view == 4) { sv.focus = NONE; sv.ZoomTo(m, c); } else FlyMap(c);
+        return;
+    }
+    if (view == 3 || view == 4) {
+        double a, b; int d;
+        if (!sv.Slice(m, k.node, a, b, d) || b - a < 1e-15) return;
+        const double f = (b - a) / k.r;
+        for (double* v : {&sv.v0, &sv.v1, &sv.t0, &sv.t1}) *v = std::clamp(a + (*v - k.x) * f, 0.0, 1.0);
+        return;
+    }
+    ZoomMap* z = view == 1 ? nullptr : Zm();
+    double x, y, r;
+    if (!(z ? z->WorldOf(m, k.node, x, y, r) : bub.WorldOf(m, k.node, x, y, r)) || r <= 0) return;
+    const double f = r / k.r;
+    auto move = [&](double& cx, double& cy, double& cs) { cx = x + (cx - k.x) * f; cy = y + (cy - k.y) * f; cs /= f; };
+    if (z) { move(z->camX, z->camY, z->camS); move(z->tX, z->tY, z->tS); }
+    else { move(bub.camX, bub.camY, bub.camS); move(bub.tX, bub.tY, bub.tS); }
 }
 
 void App::NavigatePath(std::wstring path) {
@@ -1812,6 +2162,7 @@ void App::NavigatePath(std::wstring path) {
     if (first == std::wstring::npos) return;
     path = path.substr(first, path.find_last_not_of(L" \t\r\n\"") - first + 1);
     std::replace(path.begin(), path.end(), L'/', L'\\');
+    while (path.size() > 3 && path.back() == L'\\') path.pop_back();
     if (path.size() == 2 && path[1] == L':') path += L'\\';
     const uint64_t generation = ++navigationGeneration;
     uint32_t found = FindByPath(path);
@@ -1821,9 +2172,11 @@ void App::NavigatePath(std::wstring path) {
     const HWND h = hwnd;
     status = T(L"Проверяю путь…", L"Checking path…");
     std::thread([h, path = std::move(path), generation] {
-        const DWORD attributes = GetFileAttributesW(LongPath(path).c_str());
-        auto result = new PathCheck{path, attributes, generation};
-        if (!PostMessageW(h, WM_PATHCHECK, 0, (LPARAM)result)) delete result;
+        try {
+            const DWORD attributes = GetFileAttributesW(LongPath(path).c_str());
+            auto result = std::make_unique<PathCheck>(PathCheck{path, attributes, generation});
+            if (PostMessageW(h, WM_PATHCHECK, 0, (LPARAM)result.get())) (void)result.release();
+        } catch (...) {}
     }).detach();
 }
 
@@ -1845,17 +2198,17 @@ static LRESULT CALLBACK PathEditProc(HWND h, UINT message, WPARAM w, LPARAM l) {
     App* app = g_app;
     if (!app || !app->oldPathProc) return DefWindowProcW(h, message, w, l);
     if (message == WM_GETDLGCODE) return DLGC_WANTALLKEYS | DLGC_WANTCHARS;
-    if (message == WM_CHAR && (w == 13 || w == 27)) return 0;
+    if (message == WM_CHAR && (w == 13 || w == 27 || w == 1)) return 0;
     if (message == WM_KEYDOWN) {
         if (w == 'A' && (GetKeyState(VK_CONTROL) & 0x8000)) { SendMessageW(h, EM_SETSEL, 0, -1); return 0; }
         if (w == VK_RETURN) {
             const int length = GetWindowTextLengthW(h);
             std::wstring path(length + 1, L'\0'); GetWindowTextW(h, path.data(), length + 1); path.resize(length);
             app->NavigatePath(std::move(path));
-            if (!app->testRun) SetFocus(app->hwnd);
+            app->ClosePath();
             return 0;
         }
-        if (w == VK_ESCAPE) { SetWindowTextW(h, app->shownPath.c_str()); if (!app->testRun) SetFocus(app->hwnd); return 0; }
+        if (w == VK_ESCAPE) { app->ClosePath(); return 0; }
     }
     return CallWindowProcW(app->oldPathProc, h, message, w, l);
 }
@@ -1881,24 +2234,25 @@ void App::OnDeleteDone(DelResult* raw) {
     }
     if (pendingDeletes) pendingDeletes--;
     if (!model) return;
-    StopSearch();
+    StopSearch(); HaltMaps();
     if (filesThread.joinable()) filesThread.join();
     const bool same = r->modelGen == modelGen;
+    const Look look = TakeLook();
     uint64_t freed = 0; size_t done = 0;
     for (auto& it : r->items) {
         const uint32_t i = same ? it.node : FindExact(it.path);
         if (it.ok) { done++; freed += it.alloc; }
         if (i == NONE) continue;
-        model->n[i].flags &= ~NF_PENDING;
+        WT_CHANGES_TREE; model->n[i].flags &= ~NF_PENDING;
         if (it.ok && Gone(LongPath(it.path))) { model->Remove(i); MarkMoved(model->n[i].parent); }
-        else diskRefresh.Touch(it.path, true);
+        else diskRefresh.Touch(it.path, !(same && r->permanent));  // what went away for good is known file by file
     }
     if (same && done < r->items.size()) {
         for (uint32_t f : r->removedFiles) model->Remove(f, false);
         for (uint32_t d : r->removedDirs) model->Remove(d, false);
         for (auto& it : r->items) {
             if (it.ok) continue;
-            freed += it.alloc - std::min(it.alloc, model->n[it.node].alloc);
+            freed += it.alloc - std::min(it.alloc, +model->n[it.node].alloc);
         }
         std::unordered_set<uint32_t> shrunk;
         for (auto* list : {&r->removedFiles, &r->removedDirs}) for (uint32_t i : *list) if (model->Live(model->n[i].parent)) shrunk.insert(model->n[i].parent);
@@ -1913,6 +2267,7 @@ void App::OnDeleteDone(DelResult* raw) {
         const wchar_t* why = r->error == ERROR_SHARING_VIOLATION || r->error == ERROR_LOCK_VIOLATION || r->error == ERROR_USER_MAPPED_FILE ? T(L"занято другой программой", L"in use by another program")
                            : r->error == ERROR_ACCESS_DENIED ? T(L"нет доступа или файл запущен", L"access denied or the file is running")
                            : r->error == ERROR_FILENAME_EXCED_RANGE ? T(L"путь слишком длинный для корзины, поможет Shift+Del", L"path too long for the Recycle Bin, use Shift+Del")
+                           : r->error == ERROR_INVALID_NAME ? T(L"корзина не понимает такое имя, поможет Shift+Del", L"the Recycle Bin cannot take this name, use Shift+Del")
                            : r->error == ERROR_CANCELLED ? T(L"отменено", L"cancelled") : T(L"ошибка", L"error");
         _snwprintf_s(b, _TRUNCATE, T(L"Удалено не всё (%s, осталось %s). %s: %s", L"Not everything was deleted (%s, %s left). %s: %s"), FormatSize(freed).c_str(),
                      FormatCount(std::max<size_t>(1, r->failed)).c_str(), why, (r->errorPath.empty() ? what : r->errorPath).c_str());
@@ -1920,6 +2275,7 @@ void App::OnDeleteDone(DelResult* raw) {
     status = b;
     BumpMap(true);
     ForgetMaps();
+    KeepLook(look);
     MoveSelection();
     RefreshRows();
     PruneFiles();
@@ -1938,13 +2294,13 @@ std::wstring App::TypeName(const std::wstring& ext) {
 
 void App::TypeWorker() {
     CoInitializeEx(nullptr, COINIT_MULTITHREADED);
-    for (;;) {
-        std::wstring ext;
+    for (;;) try {
+        std::wstring ext; int tongue;
         {
             std::unique_lock<std::mutex> lk(typeMu);
             typeCv.wait(lk, [&] { return quitting || !typeQueue.empty(); });
             if (quitting) break;
-            ext = typeQueue.front(); typeQueue.pop_front();
+            ext = typeQueue.front(); typeQueue.pop_front(); tongue = typeTongue;
         }
         std::wstring q = L"." + ext;
         std::wstring name;
@@ -1954,10 +2310,11 @@ void App::TypeWorker() {
         if (ext.empty()) name = T(L"(без расширения)", L"(no extension)");
         {
             std::lock_guard<std::mutex> lk(typeMu);
+            if (tongue != typeTongue) continue;  // the language was switched meanwhile: asked again
             typeNames[ext] = name;
         }
         PostMessageW(hwnd, WM_TYPENAME, 0, 0);
-    }
+    } catch (...) { Sleep(200); }  // out of memory: that type stays without a name
     CoUninitialize();
 }
 
@@ -2098,6 +2455,10 @@ void App::ViewIcon(int v, float x, float y, uint32_t col) {
         for (auto p : {D2D1::Point2F(x - 3 * u, y - 7 * u), D2D1::Point2F(x + 7 * u, y - 2 * u), D2D1::Point2F(x - 7 * u, y + 4 * u), D2D1::Point2F(x + 3 * u, y + 7 * u)}) dc->DrawLine(o, p, b, 1.3f * u);
         break;
     }
+    case 10:  // fractal: a ball with balls on it
+        dc->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(x, y), 4.2f * u, 4.2f * u), b, 1.4f * u);
+        for (int i = 0; i < 6; i++) { const float a = i * 1.0472f + 0.52f; dc->FillEllipse(D2D1::Ellipse(D2D1::Point2F(x + 6.1f * u * std::cos(a), y + 6.1f * u * std::sin(a)), 1.7f * u, 1.7f * u), b); }
+        break;
     case 9: {  // graph
         const D2D1_POINT_2F o = D2D1::Point2F(x - 1 * u, y);
         const struct { float x, y, r; } q[] = {{-6, -5, 1.9f}, {5.5f, -5.5f, 2.2f}, {6, 4, 1.7f}, {-4, 6, 2.1f}};
@@ -2129,15 +2490,21 @@ void App::DrawToolbar() {
     auto* dc = g.dc();
     float y0 = 10 * S, y1 = rcTool.bottom - 8 * S, h = y1 - y0;
     float x = 14 * S;
+    // One row for everything. When the window is too narrow for it the words go first; below minWide it cannot be made.
+    const float total = rcTool.right - rcTool.left;
+    const int extras = (elevated ? 0 : 1) + (updVersion.empty() ? 0 : 1);
+    auto need = [&](bool tight) { return ((tight ? 46 : 138) + 52.f * drives.size() + (tight ? 158 : 274) + 11 * (tight ? 28 : 34) + 22 + 50 + (tight ? 42.f * extras : (elevated ? 0 : 96) + (updVersion.empty() ? 0 : 130)) + 24) * S; };
+    const bool tight = total < need(false);
+    minWide = need(true) + 20 * S;
     // logo: three nested circles and the name
     {
         float cx = x + 12 * S, cy = (y0 + y1) / 2;
         dc->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), 12 * S, 12 * S), g.Brush(0x24345E));
         dc->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx - 3 * S, cy + 3 * S), 6.5f * S, 6.5f * S), g.Brush(0x41C9B4));
         dc->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx + 5 * S, cy - 4 * S), 3.6f * S, 3.6f * S), g.Brush(0xF29D38));
-        Text(L"WarpTree", RC(cx + 18 * S, y0 - 2 * S, cx + 120 * S, cy + 6 * S), fBig.Get(), C_TEXT);
-        Text(WT_VERSION_W, RC(cx + 18 * S, cy + 3 * S, cx + 120 * S, y1 + 2 * S), fSmall.Get(), C_DIM);
-        x = cx + 112 * S;
+        if (!tight) Text(L"WarpTree", RC(cx + 18 * S, y0 - 2 * S, cx + 120 * S, cy + 6 * S), fBig.Get(), C_TEXT);
+        if (!tight) Text(WT_VERSION_W, RC(cx + 18 * S, cy + 3 * S, cx + 120 * S, y1 + 2 * S), fSmall.Get(), C_DIM);
+        x = cx + (tight ? 20 : 112) * S;
     }
     auto pill = [&](const std::wstring& label, int id, float w, uint32_t fillCol, uint32_t textCol, bool ghost) {
         D2D1_RECT_F r = RC(x, y0 + 2 * S, x + w, y1 - 2 * S);
@@ -2150,13 +2517,14 @@ void App::DrawToolbar() {
         x += w + 6 * S;
     };
     // space budget for one row
-    float total = rcTool.right - rcTool.left;
-    float segNeed = 9 * 34 * S + 12 * S;                                    // the view switcher at its smallest (icons only)
-    float rightFixed = segNeed + 50 * S + (elevated ? 0 : 96 * S) + (updVersion.empty() ? 0 : 130 * S) + 24 * S;
-    float leftButtons = (88 + 78 + 86 + 18) * S;
+    const float extra = 50 * S + (elevated ? 0 : (tight ? 42 : 96) * S) + (updVersion.empty() ? 0 : (tight ? 42 : 130) * S) + 18 * S;
+    const float minSeg = (tight ? 28 : 34) * S;
+    float rightFixed = 11 * minSeg + 22 * S + extra + 6 * S;
+    float leftButtons = (tight ? 158 : 274) * S;
     float chipRoom = total - x - rightFixed - leftButtons;
     float chipW = std::clamp(chipRoom / std::max<size_t>(1, drives.size()) - 6 * S, 46 * S, 150 * S);
-    for (size_t i = 0; i < drives.size(); i++) {
+    const size_t chips = std::min(drives.size(), (size_t)std::max(1.f, chipRoom / (chipW + 6 * S) + 0.01f));  // never over the buttons
+    for (size_t i = 0; i < chips; i++) {
         auto& d = drives[i];
         D2D1_RECT_F r = RC(x, y0, x + chipW, y1);
         bool hot = In(r, mx, my);
@@ -2187,32 +2555,31 @@ void App::DrawToolbar() {
         x += chipW + 6 * S;
     }
     x += 4 * S;
-    pill(T(L"Все диски", L"All drives"), B_SCAN_ALL, 88 * S, 0, C_TEXT, true);
-    pill(T(L"Папка…", L"Folder…"), B_FOLDER, 78 * S, 0, C_TEXT, true);
+    pill(tight ? T(L"Все", L"All") : T(L"Все диски", L"All drives"), B_SCAN_ALL, (tight ? 42 : 88) * S, 0, C_TEXT, true);
+    pill(tight ? T(L"Папка", L"Folder") : T(L"Папка…", L"Folder…"), B_FOLDER, (tight ? 54 : 78) * S, 0, C_TEXT, true);
     bool busy = building || !jobs.empty() || !filesDone.load() || filterActive;
-    pill(busy ? T(L"Прервать", L"Stop") : T(L"Обновить", L"Refresh"), busy ? B_STOP : B_RESCAN, 86 * S, 0, busy ? C_WARN : C_TEXT, true);
+    pill(tight ? (busy ? L"✕" : L"⟳") : busy ? T(L"Прервать", L"Stop") : T(L"Обновить", L"Refresh"), busy ? B_STOP : B_RESCAN, (tight ? 34 : 86) * S, 0, busy ? C_WARN : C_TEXT, true);
     float leftEnd = x;
     // right side: segmented view switcher, then language / boost / update before it
-    const wchar_t* names[10] = {T(L"Классика", L"Classic"), T(L"Пузыри", L"Bubbles"), T(L"Плитки", L"Tiles"), T(L"Солнце", L"Sunburst"),
-                               T(L"Пламя", L"Flame"), T(L"Город 3D", L"3D City"), T(L"L-дерево", L"L-Tree"), T(L"Галактика", L"Galaxy"), T(L"Витраж", L"Glass"), T(L"Граф", L"Graph")};
-    int ids[10] = {B_VIEW0, B_VIEW1, B_VIEW2, B_VIEW3, B_VIEW4, B_VIEW5, B_VIEW6, B_VIEW7, B_VIEW8, B_VIEW9};
-    float extra = 50 * S + (elevated ? 0 : 96 * S) + (updVersion.empty() ? 0 : 130 * S) + 18 * S;
+    const wchar_t* names[11] = {T(L"Классика", L"Classic"), T(L"Пузыри", L"Bubbles"), T(L"Плитки", L"Tiles"), T(L"Солнце", L"Sunburst"),
+                               T(L"Пламя", L"Flame"), T(L"Город 3D", L"3D City"), T(L"L-дерево", L"L-Tree"), T(L"Галактика", L"Galaxy"), T(L"Витраж", L"Glass"), T(L"Граф", L"Graph"), T(L"Фрактал", L"Fractal")};
+    int ids[11] = {B_VIEW0, B_VIEW1, B_VIEW2, B_VIEW3, B_VIEW4, B_VIEW5, B_VIEW6, B_VIEW7, B_VIEW8, B_VIEW9, B_VIEW10};
     float segRoom = rcTool.right - 14 * S - leftEnd - extra;
-    float segW = std::clamp(segRoom / 10, 34 * S, 104 * S);
+    float segW = std::clamp(segRoom / 11, minSeg, 104 * S);
     bool labels = segW >= 78 * S;
-    float segTotal = segW * 10 + 8 * S;
+    float segTotal = segW * 11 + 8 * S;
     float sx0 = rcTool.right - 14 * S - segTotal;
     x = std::max(leftEnd + 6 * S, sx0 - extra + 12 * S);
     if (!updVersion.empty())
-        pill(updBusy ? T(L"Скачиваю…", L"Downloading…") : (std::wstring(L"⬆ ") + updVersion).c_str(), B_UPDATE, 124 * S, 0x2FAE6A, 0xFFFFFF, false);
-    if (!elevated) pill(L"⚡ MFT", B_ELEVATE, 90 * S, 0xC48A1E, 0xFFFFFF, false);
+        pill(tight ? (updBusy ? L"…" : L"⬆") : updBusy ? T(L"Скачиваю…", L"Downloading…") : (std::wstring(L"⬆ ") + updVersion).c_str(), B_UPDATE, (tight ? 36 : 124) * S, 0x2FAE6A, 0xFFFFFF, false);
+    if (!elevated) pill(tight ? L"⚡" : L"⚡ MFT", B_ELEVATE, (tight ? 36 : 90) * S, 0xC48A1E, 0xFFFFFF, false);
     pill(g_en ? L"EN" : L"RU", B_LANG, 44 * S, 0, C_DIM, true);
     D2D1_RECT_F seg = RC(sx0, y0, sx0 + segTotal, y1);
     D2D1_ROUNDED_RECT sr{seg, 10 * S, 10 * S};
     dc->FillRoundedRectangle(sr, g.Brush(C_CHIP));
     dc->DrawRoundedRectangle(sr, g.Brush(C_LINE), 1.f);
     float sxp = seg.left + 4 * S;
-    for (int i = 0; i < 10; i++) {
+    for (int i = 0; i < 11; i++) {
         D2D1_RECT_F r = RC(sxp, seg.top + 4 * S, sxp + segW, seg.bottom - 4 * S);
         bool act = view == i, hot = In(r, mx, my);
         D2D1_ROUNDED_RECT rr{r, 7 * S, 7 * S};
@@ -2222,9 +2589,9 @@ void App::DrawToolbar() {
             dc->FillRoundedRectangle(rr, g.Brush(C_ACC));
         } else if (hot) dc->FillRoundedRectangle(rr, g.Brush(C_HOVER));
         uint32_t tc2 = act ? 0xFFFFFF : (hot ? C_TEXT : C_DIM);
-        float iconX = labels ? r.left + 16 * S : (r.left + r.right) / 2;
+        float iconX = labels ? r.left + 14 * S : (r.left + r.right) / 2;
         ViewIcon(i, iconX, (r.top + r.bottom) / 2, tc2);
-        if (labels) Text(names[i], RC(r.left + 28 * S, r.top, r.right - 4 * S, r.bottom), fL.Get(), tc2);
+        if (labels) Text(names[i], RC(r.left + 25 * S, r.top, r.right, r.bottom), fL.Get(), tc2);
         btns.push_back({r, ids[i]});
         sxp += segW;
     }
@@ -2235,11 +2602,12 @@ void App::DrawTabs() {
     Card(rcLeft);
     float x = rcTabs.left + 10 * S;
     const wchar_t* names[2] = {T(L"Дерево", L"Tree"), T(L"Поиск", L"Search")};
-    D2D1_RECT_F box = RC(x, rcTabs.top + 8 * S, x + 172 * S, rcTabs.bottom - 4 * S);
+    D2D1_RECT_F box = RC(x, rcTabs.top + 8 * S, x + std::min(172 * S, std::max(60 * S, rcLeft.right - rcLeft.left - 20 * S)), rcTabs.bottom - 4 * S);
+    const float half = (box.right - box.left - 6 * S) / 2;
     D2D1_ROUNDED_RECT br{box, 8 * S, 8 * S};
     dc->FillRoundedRectangle(br, g.Brush(C_BG));
     for (int i = 0; i < 2; i++) {
-        D2D1_RECT_F r = RC(box.left + 3 * S + i * 83 * S, box.top + 3 * S, box.left + 3 * S + (i + 1) * 83 * S, box.bottom - 3 * S);
+        D2D1_RECT_F r = RC(box.left + 3 * S + i * half, box.top + 3 * S, box.left + 3 * S + (i + 1) * half, box.bottom - 3 * S);
         bool act = leftTab == i;
         D2D1_ROUNDED_RECT rr{r, 6 * S, 6 * S};
         if (act) dc->FillRoundedRectangle(rr, g.Brush(0x262D3A));
@@ -2297,7 +2665,7 @@ void App::DrawTree(D2D1_RECT_F a) {
         D2D1_RECT_F r = RC(x + 6 * S, a.top, x + w - 6 * S, a.top + hh);
         std::wstring h = hdr[c];
         if (c == sortCol) h += sortDesc ? L" ▾" : L" ▴";
-        Text(h, r, c == 0 ? fB.Get() : fB.Get(), c == sortCol ? C_TEXT : C_DIM);
+        Text(h, r, fB.Get(), c == sortCol ? C_TEXT : C_DIM);
         dc->FillRectangle(RC(x + w - 1, a.top + 4 * S, x + w, a.top + hh - 4 * S), g.Brush(C_LINE));
         x += w;
     }
@@ -2327,7 +2695,7 @@ void App::DrawTree(D2D1_RECT_F a) {
         bool dir = n.flags & NF_DIR;
         float ix = cx[0] + 6 * S + row.depth * 16 * S;
         // expander
-        if (dir && n.count > 0) {
+        if (dir && n.files + n.folders > 0) {
             float ex = ix + 5 * S, ey = y + rh / 2;
             bool open = expanded[row.node];
             ID2D1PathGeometry* geo = open ? triOpen.Get() : triClosed.Get();
@@ -2397,21 +2765,32 @@ void App::DrawFiles(D2D1_RECT_F a) {
     D2D1_RECT_F ft = RC(rcFilter.left + 8 * S, rcFilter.top, rcFilter.right - 8 * S, rcFilter.bottom);
     if (filter.empty() && !filterFocus) Text(T(L"Найти файл или папку  (Ctrl+F)", L"Find a file or folder  (Ctrl+F)"), ft, fL.Get(), 0x5C636D);
     else {
-        std::wstring t = filter;
-        if (filterFocus && ((GetTickCount() / 530) & 1) == 0) t += L"▏";
-        Text(t, ft, fL.Get(), C_TEXT);
+        if (caretFor != filter) { filterCaret = filter.size(); caretFor = filter; }
+        float at = 0;
+        if (IDWriteTextLayout* l = filter.empty() ? nullptr : tc.Get(g.dw(), fL.Get(), filter.data(), (UINT32)filter.size(), 100000, ft.bottom - ft.top)) {
+            float py = 0; DWRITE_HIT_TEST_METRICS q{};
+            l->HitTestTextPosition((UINT32)std::min(filterCaret, filter.size() - 1), filterCaret >= filter.size(), &at, &py, &q);
+        }
+        const float wide = ft.right - ft.left - 2 * S;
+        filterShift = filterFocus ? std::clamp(filterShift, std::max(0.f, at - wide), at) : 0;
+        dc->PushAxisAlignedClip(ft, D2D1_ANTIALIAS_MODE_ALIASED);
+        Text(filter, RC(ft.left - filterShift, ft.top, filterFocus ? ft.left + 100000 - filterShift : ft.right, ft.bottom), fL.Get(), C_TEXT);
+        if (filterFocus && ((GetTickCount64() / 530) & 1) == 0) dc->FillRectangle(RC(ft.left + at - filterShift, ft.top + 7 * S, ft.left + at - filterShift + std::max(1.f, S), ft.bottom - 7 * S), g.Brush(C_TEXT));
+        dc->PopAxisAlignedClip();
     }
     float rh = RowH(), hh = HdrH();
     dc->PushAxisAlignedClip(a, D2D1_ANTIALIAS_MODE_ALIASED);
     dc->FillRectangle(RC(a.left, a.top, a.right, a.top + hh), g.Brush(C_HDR));
     float W = a.right - a.left;
-    float c0 = a.left, c1 = a.left + W * 0.34f, c2 = a.right - 300 * S, c3 = a.right - 210 * S, c4 = a.right - 130 * S;
-    if (c2 < c1 + 80 * S) c2 = c1 + 80 * S;
+    float c0 = a.left, c1 = a.left + W * 0.34f;
+    // a narrow panel drops the date first, then the size, and never lets columns run over each other
+    const float dateW = W < 580 * S ? 10 * S : 130 * S, sizeW = W < 400 * S ? 0 : 90 * S;
+    float c4 = a.right - dateW, c3 = c4 - 80 * S, c2 = std::max(c1, c3 - sizeW);
     Text(T(L"Имя", L"Name"), RC(c0 + 8 * S, a.top, c1, a.top + hh), fB.Get(), C_DIM);
     Text(T(L"Папка", L"Folder"), RC(c1 + 6 * S, a.top, c2, a.top + hh), fB.Get(), C_DIM);
     Text(T(L"Размер", L"Size"), RC(c2, a.top, c3 - 6 * S, a.top + hh), fR.Get(), C_DIM);
     Text(T(L"На диске", L"Allocated"), RC(c3, a.top, c4 - 6 * S, a.top + hh), fR.Get(), C_DIM);
-    Text(T(L"Изменён", L"Modified"), RC(c4 + 6 * S, a.top, a.right, a.top + hh), fB.Get(), C_DIM);
+    Text(T(L"Изменён", L"Modified"), RC(c4 + 6 * S, a.top, a.right - 10 * S, a.top + hh), fB.Get(), C_DIM);
     if (model) {
         int vis = VisibleRows() + 1;
         fileTop = std::clamp(fileTop, 0, std::max(0, (int)fileRows.size() - VisibleRows()));
@@ -2446,9 +2825,10 @@ void App::DrawTypes(D2D1_RECT_F a) {
     dc->PushAxisAlignedClip(a, D2D1_ANTIALIAS_MODE_ALIASED);
     dc->FillRectangle(RC(a.left + 8 * S, a.top + hh - 1, a.right - 8 * S, a.top + hh), g.Brush(C_LINE));
     float W = a.right - a.left;
-    float c0 = a.left, c1 = a.left + 96 * S, c5 = a.right - 70 * S, c4 = c5 - 84 * S, c3 = c4 - 84 * S, c2 = c3 - 64 * S;
-    if (c2 < c1 + 60 * S) c2 = c1 + 60 * S;
-    (void)W;
+    float c0 = a.left, c1 = a.left + 96 * S;
+    // a narrow table drops the size (the space on disk stays), then the type name, then the number of files
+    float c5 = a.right - (W < 330 * S ? 10 : 70) * S, c4 = c5 - 84 * S, c3 = c4 - (W < 470 * S ? 0 : 84) * S, c2 = std::max(c1, c3 - 64 * S);
+    if (c2 < c1 + 56 * S) c1 = std::max(c0 + 60 * S, c2 - 4 * S);
     Text(T(L"Расширение", L"Extension"), RC(c0 + 8 * S, a.top, c1, a.top + hh), fB.Get(), C_DIM);
     Text(T(L"Тип файла", L"File type"), RC(c1 + 4 * S, a.top, c2, a.top + hh), fB.Get(), C_DIM);
     Text(L"%", RC(c2, a.top, c3 - 6 * S, a.top + hh), fR.Get(), C_DIM);
@@ -2494,6 +2874,7 @@ void App::DrawMap() {
     const Model& m = *model;
     if (view == 1) {
         // labels
+        dc->PushAxisAlignedClip(rcMap, D2D1_ANTIALIAS_MODE_ALIASED);
         int drawnLabels = 0;
         std::vector<D2D1_RECT_F> placed;
         for (auto& L : bub.labels) {
@@ -2506,14 +2887,25 @@ void App::DrawMap() {
             float w = std::max(40 * S, std::floor(std::min(r * 1.7f, 420 * S) / (20 * S)) * 20 * S);  // bucketed: text layouts stay cached while zooming
             float cy = L.dir ? (r > 70 * S ? L.y - r + 20 * S + fh : L.y) : L.y;
             if (L.dir && r > 70 * S) cy = L.y - r * 0.80f;
+            float tw = std::min(w, (float)std::max<size_t>(nm.size(), r > 42 * S ? 8 : 0) * fh * 0.58f + 6 * S);
+            auto boxAt = [&](float y) { return RC(L.x - tw / 2, y - fh * 0.95f, L.x + tw / 2, y + (r > 42 * S ? fh * 1.3f : fh * 0.25f)); };
+            D2D1_RECT_F box = boxAt(cy);
+            // a name that would lie on a bigger one goes under it while there is room in the circle, or is left out
+            bool clash = true;
+            for (int k = 0; k < 4 && clash; k++) {
+                clash = false;
+                for (auto& p : placed) if (box.left < p.right && box.right > p.left && box.top < p.bottom && box.bottom > p.top) {
+                    clash = true;
+                    const float y = p.bottom + fh * 0.95f + 2 * S;
+                    if (!L.dir || r <= 70 * S || y > L.y - r * 0.5f) { k = 4; break; }
+                    cy = y; box = boxAt(cy);
+                    break;
+                }
+            }
             D2D1_RECT_F tr = RC(L.x - w / 2, cy - fh, L.x + w / 2, cy + fh * 0.2f);
             if (tr.bottom < rcMap.top || tr.top > rcMap.bottom || tr.right < rcMap.left || tr.left > rcMap.right) continue;
             if (r < 24 * S && !L.dir) continue;
             // drop labels that would overlap a bigger one already placed
-            float tw = std::min(w, (float)std::max<size_t>(nm.size(), r > 42 * S ? 8 : 0) * fh * 0.58f + 6 * S);
-            D2D1_RECT_F box = RC(L.x - tw / 2, tr.top + fh * 0.25f, L.x + tw / 2, tr.bottom + (r > 42 * S ? fh * 0.9f : 0));
-            bool clash = false;
-            for (auto& p : placed) if (box.left < p.right && box.right > p.left && box.top < p.bottom && box.bottom > p.top) { clash = true; break; }
             if (clash) continue;
             placed.push_back(box);
             // shadow + text
@@ -2529,6 +2921,7 @@ void App::DrawMap() {
             }
             drawnLabels++;
         }
+        dc->PopAxisAlignedClip();
         // breadcrumb / hint
         D2D1_RECT_F hint = RC(rcMap.left + 10 * S, rcMap.top + 8 * S, rcMap.right - 10 * S, rcMap.top + 28 * S);
         (void)hint;
@@ -2540,6 +2933,7 @@ void App::DrawMap() {
     if (auto* z = Zm()) { DrawZoomLabels(*z); return; }
     if (view >= 3) { DrawSliceLabels(); return; }
     DrawTreemapLabels();
+    if (pathEditing) DrawCrumb(sel != NONE ? sel : BubbleRoot());
     // treemap overlays: selection and hover outlines
     auto outline = [&](uint32_t node, uint32_t col, float w) {
         int ri = tm.Find(m, node);
@@ -2562,7 +2956,7 @@ void App::DrawZoomLabels(ZoomMap& z) {
     std::vector<D2D1_RECT_F> placed;
     placed.push_back(RC(rcMap.left, rcMap.top, rcMap.right, rcMap.top + 34 * S));         // the path bar
     placed.push_back(RC(rcMap.left, rcMap.bottom - 26 * S, rcMap.right, rcMap.bottom));   // the hint line
-    if (view == 7 || view == 9) { placed.push_back(LegendRect()); placed.push_back(RC(rcMap.right - 260 * S, rcMap.top, rcMap.right, rcMap.top + 68 * S)); }
+    if (view == 7 || view >= 9) { placed.push_back(LegendRect()); placed.push_back(RC(rcMap.right - 300 * S, rcMap.top, rcMap.right, rcMap.top + 68 * S)); }
     if (view == 9 && graph.Fun()) DrawFaces();
     int cnt = 0;
     for (auto& L : z.labels) {
@@ -2570,12 +2964,13 @@ void App::DrawZoomLabels(ZoomMap& z) {
         if (!m.Live(L.node) && L.node != 0) continue;
         const bool under = L.room > 0;  // hangs below its dot
         std::wstring nm(m.Name(L.node)), sz = FormatSize(m.n[L.node].alloc);
-        if (L.more) nm = L"+" + FormatCount(L.more);
-        const int fi = under ? (L.big > 30 * S ? 2 : L.big > 14 * S ? 1 : 0) : L.tag ? 0 : L.r > 260 ? 3 : L.r > 120 ? 2 : L.r > 55 ? 1 : 0;
+        uint32_t own = NONE;            // a large folder of the fractal: its name wears its colour
+        if (view == 10) for (auto& q : fr.groups) if (q.node == L.node) own = q.color;
+        const int fi = own != NONE && L.tag ? 1 : under ? (L.big > 30 * S ? 2 : L.big > 14 * S ? 1 : 0) : L.tag ? 0 : L.r > 260 ? 3 : L.r > 120 ? 2 : L.r > 55 ? 1 : 0;
         const float fh = (11 + fi * 3.5f) * S;
         // bucketed: text layouts stay cached while zooming
         float room = under ? std::floor(L.room / (20 * S)) * 20 * S : L.tag ? 240 * S : std::max(36 * S, std::floor(std::min(L.r * 1.7f, 420 * S) / (20 * S)) * 20 * S);
-        const bool two = under ? !L.more && (L.big > 12 * S || L.node == hover) : L.tag || L.r > 40 * S;
+        const bool two = under ? L.big > 12 * S || L.node == hover : L.tag || L.r > 40 * S;
         auto wide = [&](const std::wstring& s, IDWriteTextFormat* f) {
             DWRITE_TEXT_METRICS tm{};
             if (auto* l = tc.Get(g.dw(), f, s.data(), (UINT32)s.size(), room, fh * 1.6f)) l->GetMetrics(&tm);
@@ -2589,7 +2984,8 @@ void App::DrawZoomLabels(ZoomMap& z) {
         for (auto& p : placed) if (box.left < p.right && box.right > p.left && box.top < p.bottom && box.bottom > p.top) { clash = true; break; }
         if (clash) continue;
         placed.push_back(box); cnt++;
-        if (L.tag) dc->FillRoundedRectangle(D2D1_ROUNDED_RECT{box, 5 * S, 5 * S}, g.Brush(0x0A0C10, 0.66f));
+        if (L.tag) dc->FillRoundedRectangle(D2D1_ROUNDED_RECT{box, 5 * S, 5 * S}, g.Brush(0x0A0C10, own != NONE ? 0.82f : 0.66f));
+        if (L.tag && own != NONE) dc->DrawRoundedRectangle(D2D1_ROUNDED_RECT{box, 5 * S, 5 * S}, g.Brush(own), 1.6f * S);
         for (int k = 0; k < 2; k++) {
             const float o = k == 0 ? 1.f : 0.f, al = (k == 0 ? 0.8f : 1.f) * L.a;
             const float top = box.top + 1 * S;
@@ -2602,50 +2998,77 @@ void App::DrawZoomLabels(ZoomMap& z) {
                                         L"branches: folders, thickness = size · leaves: files, colour = type · wheel: zoom · drag: move · double-click: dive in / open file · Esc: all")
                         : view == 7 ? T(L"звёзды: папки · планеты: файлы, цвет по типу, размер по весу · наведи: замрёт · колесо: зум · двойной клик: внутрь / открыть файл · Esc: всё",
                                         L"stars: folders · planets: files, colour = type, size = size on disk · hover: stop · wheel: zoom · double-click: dive in / open file · Esc: all")
-                        : view == 9 ? T(L"тащи любой узел · двойной клик: раскрыть или закрыть папку, открыть файл · колесо: зум · наведи: путь до корня · E: эмодзи · Esc: всё",
-                                        L"drag any dot · double-click: open or close a folder, open a file · wheel: zoom · hover: the way to the root · E: emoji · Esc: all")
+                        : view == 10 ? T(L"одна деталь = один файл, площадь = вес · цвет: папка · тащи: крутить · колесо: зум · двойной клик: папка на весь фрактал / открыть файл · M: форма · Backspace: вверх · Esc: всё",
+                                         L"one piece = one file, area = size · colour: folder · drag: turn · wheel: zoom · double-click: folder over the whole fractal / open file · M: shape · Backspace: up · Esc: all")
+                        : view == 9 ? T(L"все файлы на экране, мелкие видны ближе · тащи узлы · двойной клик: раскрыть или закрыть папку, открыть файл · колесо: зум · наведи: путь до корня · E: эмодзи · Esc: всё",
+                                        L"every file is on screen, small ones show up closer · drag dots · double-click: open or close a folder, open a file · wheel: zoom · hover: the way to the root · E: emoji · Esc: all")
                                     : T(L"площадь: размер · рамки: папки · стёкла: файлы, цвет по типу · колесо: зум · двойной клик: внутрь / открыть файл · Esc: всё",
                                         L"area = size · frames: folders · panes: files, colour = type · wheel: zoom · double-click: dive in / open file · Esc: all");
     dc->FillRectangle(RC(rcMap.left, rcMap.bottom - 26 * S, rcMap.right, rcMap.bottom), g.Brush(0x0F1318, 0.72f));  // bright glass runs under it
     Text(hint, RC(rcMap.left + 10 * S, rcMap.bottom - 24 * S, rcMap.right - 10 * S, rcMap.bottom - 4 * S), fSmall.Get(), C_DIM, 0.85f);
-    if (view == 7 || view == 9) { DrawLegend(); DrawMapButtons(); }
+    if (view == 7 || view >= 9) { DrawLegend(); DrawMapButtons(); }
     DrawHoverCard();
     dc->PopAxisAlignedClip();
 }
 
-// ---- emoji: every kind is drawn once with the colour font, then stamped as a picture
-void App::DrawFace(int kind, float x, float y, float r, float a) {
+// ---- emoji: the colour font holds them as vector outlines. Small ones are stamped from sheets drawn in advance,
+// always from a sheet at least as large as the picture on screen; bigger ones are drawn as outlines, sharp at any zoom.
+bool App::MakeFaces(double budget) {
     auto* dc = g.dc();
-    const int cols = 6, rows = (FaceCount() + cols - 1) / cols;
-    if (faceDc != dc) {
-        faceDc = dc;
-        for (auto& b : faceSheet) b.Reset();
-        for (int q = 0; q < 4; q++) {
-            const int px = 16 << q;
-            ComPtr<ID2D1BitmapRenderTarget> rt;
-            if (FAILED(dc->CreateCompatibleRenderTarget(D2D1::SizeF((float)(cols * px), (float)(rows * px)), D2D1::SizeU(cols * px, rows * px), &rt))) return;
-            ComPtr<IDWriteTextFormat> f;
-            g.dw()->CreateTextFormat(L"Segoe UI Emoji", nullptr, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, px * 0.70f, L"", &f);
-            ComPtr<ID2D1SolidColorBrush> white;
-            rt->CreateSolidColorBrush(D2D1::ColorF(0xFFFFFF), &white);
-            if (!f || !white) return;
-            f->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER); f->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-            f->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
-            rt->BeginDraw(); rt->Clear(D2D1::ColorF(0, 0.f));
-            for (int i = 0; i < FaceCount(); i++) {
-                const float cx = (float)(i % cols * px), cy = (float)(i / cols * px);
-                rt->DrawText(FaceGlyph(i), (UINT32)wcslen(FaceGlyph(i)), f.Get(), D2D1::RectF(cx, cy, cx + px, cy + px), white.Get(), D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
-            }
-            if (SUCCEEDED(rt->EndDraw())) rt->GetBitmap(&faceSheet[q]);
-        }
+    if (faceDc != dc) { faceDc = dc; faceFmt.Reset(); faceRt.Reset(); faceNext = 0; faceBad = false; faceMs = 0; for (auto& b : faceSheet) b.Reset(); }
+    if (faceBad) return false;
+    const int count = FaceCount();
+    if (faceNext >= FACE_SHEETS * count) return true;
+    const double t0 = NowSec();
+    faceBad = true;  // until this step has gone well
+    const int rows = (FaceCount() + FACE_COLS - 1) / FACE_COLS;
+    auto& f = faceFmt;
+    if (!f && FAILED(g.dw()->CreateTextFormat(L"Segoe UI Emoji", nullptr, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, 70.f, L"", &f))) return false;
+    f->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER); f->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+    f->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+    while (faceNext < FACE_SHEETS * count) {
+        const int q = faceNext / count, px = 16 << q;
+        if (!faceRt) {
+            if (FAILED(dc->CreateCompatibleRenderTarget(D2D1::SizeF((float)(FACE_COLS * px), (float)(rows * px)), D2D1::SizeU(FACE_COLS * px, rows * px), &faceRt))) return false;
+            faceRt->BeginDraw(); faceRt->Clear(D2D1::ColorF(0, 0.f));
+        } else faceRt->BeginDraw();
+        ComPtr<ID2D1SolidColorBrush> white;
+        if (FAILED(faceRt->CreateSolidColorBrush(D2D1::ColorF(0xFFFFFF), &white))) { faceRt->EndDraw(); return false; }
+        do {
+            const int i = faceNext % count;
+            faceRt->SetTransform(D2D1::Matrix3x2F(px / 100.f, 0, 0, px / 100.f, (float)(i % FACE_COLS * px), (float)(i / FACE_COLS * px)));
+            faceRt->DrawText(FaceGlyph(i), (UINT32)wcslen(FaceGlyph(i)), f.Get(), D2D1::RectF(0, 0, 100, 100), white.Get(), D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
+            faceNext++;
+        } while (faceNext % count && (budget > 1e8 || faceNext % 2));
+        if (FAILED(faceRt->EndDraw())) return false;
+        if (faceNext % count == 0) { if (FAILED(faceRt->GetBitmap(&faceSheet[q]))) return false; faceRt.Reset(); }
+        if (NowSec() - t0 > budget) break;
     }
+    faceBad = false;
+    const double took = (NowSec() - t0) * 1000;
+    faceMs += took; faceStep = std::max(faceStep, took);
+    return faceNext >= FACE_SHEETS * count;
+}
+
+void App::DrawFace(int kind, float x, float y, float r, float a) {
+    if (!MakeFaces()) return;
+    auto* dc = g.dc();
     const float R = r * 1.14f;  // the glyph fills most of its cell
+    if (x + R < rcMap.left || x - R > rcMap.right || y + R < rcMap.top || y - R > rcMap.bottom) return;
     int q = 0;
-    while (q < 3 && (16 << q) < R * 1.7f) q++;  // the sheet nearest in size: no shimmer, no blur
-    ID2D1Bitmap* b = faceSheet[q].Get();
-    if (!b) return;
-    const float px = (float)(16 << q), u = kind % cols * px, v = kind / cols * px;
-    dc->DrawBitmap(b, RC(x - R, y - R, x + R, y + R), a, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, D2D1::RectF(u + 0.5f, v + 0.5f, u + px - 0.5f, v + px - 0.5f));
+    while (q < FACE_SHEETS && (16 << q) < R * 2) q++;
+    if (q == FACE_SHEETS && R > 4000 * S) q--;  // far inside one picture: a patch of colour, no outlines needed
+    if (q == FACE_SHEETS) {
+        const bool layer = a < 0.99f;
+        if (layer) dc->PushLayer(D2D1::LayerParameters(RC(x - R, y - R, x + R, y + R), nullptr, D2D1_ANTIALIAS_MODE_ALIASED, D2D1::IdentityMatrix(), a), nullptr);
+        dc->SetTransform(D2D1::Matrix3x2F(R / 50, 0, 0, R / 50, x - R, y - R));
+        dc->DrawText(FaceGlyph(kind), (UINT32)wcslen(FaceGlyph(kind)), faceFmt.Get(), D2D1::RectF(0, 0, 100, 100), g.Brush(0xFFFFFF), D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
+        dc->SetTransform(D2D1::Matrix3x2F::Identity());
+        if (layer) dc->PopLayer();
+        return;
+    }
+    const float px = (float)(16 << q), u = kind % FACE_COLS * px, v = kind / FACE_COLS * px;
+    dc->DrawBitmap(faceSheet[q].Get(), RC(x - R, y - R, x + R, y + R), a, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, D2D1::RectF(u, v, u + px, v + px));
 }
 
 void App::DrawFaces() {
@@ -2656,14 +3079,38 @@ void App::DrawFaces() {
 D2D1_RECT_F App::LegendRect() const {
     if (rcMap.right - rcMap.left < 460 * S || rcMap.bottom - rcMap.top < 360 * S) return RC(0, 0, 0, 0);
     const bool fun = view == 9 && graph.Fun();
-    const float h = (fun ? 9 * 20 : 7 * 19) * S + 14 * S;
-    return RC(rcMap.left + 10 * S, rcMap.bottom - 34 * S - h, rcMap.left + (fun ? 262 : 172) * S, rcMap.bottom - 34 * S);
+    const bool folders = view == 10;
+    const float h = (fun || folders ? 9 * 20 : 7 * 19) * S + 14 * S;
+    return RC(rcMap.left + 10 * S, rcMap.bottom - 34 * S - h, rcMap.left + (fun ? 262 : folders ? 250 : 172) * S, rcMap.bottom - 34 * S);
 }
 
 void App::DrawLegend() {
+    foldRows.clear();
     const D2D1_RECT_F r = LegendRect();
     if (r.right <= r.left) return;
     const Model& m = *model;
+    if (view == 10) {
+        // the folders that have a colour of their own; pointing at one lights it up on the fractal
+        auto* dc = g.dc();
+        dc->FillRoundedRectangle(D2D1_ROUNDED_RECT{r, 8 * S, 8 * S}, g.Brush(0x0D1015, 0.80f));
+        const float rh = 20 * S; float y = r.top + 7 * S;
+        const double all = fr.top != NONE && fr.top < m.n.size() ? (double)m.n[fr.top].alloc : 0;
+        Text(T(L"цвет: папка · клик: повернуть к ней", L"colour: folder · click: turn to it"), RC(r.left + 10 * S, y, r.right - 8 * S, y + rh), fSmall.Get(), C_DIM);
+        for (size_t i = 0; i < fr.groups.size() && i < 8; i++) {
+            y += rh;
+            const auto& q = fr.groups[i];
+            if (!m.Live(q.node)) continue;
+            const D2D1_RECT_F row = RC(r.left + 4 * S, y, r.right - 4 * S, y + rh);
+            if (In(row, mx, my)) dc->FillRoundedRectangle(D2D1_ROUNDED_RECT{row, 5 * S, 5 * S}, g.Brush(C_HOVER));
+            dc->FillRoundedRectangle(D2D1_ROUNDED_RECT{RC(r.left + 10 * S, y + 4 * S, r.left + 22 * S, y + 16 * S), 3 * S, 3 * S}, g.Brush(q.color));
+            Text(m.Name(q.node), RC(r.left + 30 * S, y, r.right - 62 * S, y + rh), fSmall.Get(), C_TEXT);
+            const double pct = all > 0 ? 100.0 * m.n[q.node].alloc / all : 0.0;
+            wchar_t b[32]; _snwprintf_s(b, _TRUNCATE, pct > 0 && pct < 0.05 ? L"<0.1 %%" : L"%.1f %%", pct);
+            Text(b, RC(r.right - 62 * S, y, r.right - 10 * S, y + rh), fR.Get(), C_DIM);
+            btns.push_back({row, B_LEGEND + (int)i}); foldRows.push_back({row, q.node});
+        }
+        return;
+    }
     const bool fun = view == 9 && graph.Fun();
     if (legendVer != modelVer || legendFun != fun) {
         legendVer = modelVer; legendFun = fun; legend.clear();
@@ -2715,6 +3162,12 @@ void App::DrawMapButtons() {
         x -= w + 4 * S;
     };
     if (view == 9) { chip(T(L"Эмодзи", L"Emoji"), B_FUN, 78 * S, graph.Fun()); return; }
+    if (view == 10) {
+        chip(T(L"коралл", L"coral"), B_SHAPE2, 62 * S, fr.shape == 2);
+        chip(T(L"мандельбульб", L"Mandelbulb"), B_SHAPE1, 100 * S, fr.shape == 1);
+        chip(T(L"звезда смерти", L"Death Star"), B_SHAPE0, 106 * S, fr.shape == 0);
+        return;
+    }
     chip(T(L"быстрее", L"faster"), B_PACE2, 72 * S, gal.pace == 2);
     chip(T(L"тихо", L"slow"), B_PACE1, 56 * S, gal.pace == 1);
     chip(T(L"стоп", L"stop"), B_PACE0, 56 * S, gal.pace == 0);
@@ -2877,8 +3330,9 @@ void App::DrawSliceLabels() {
         Text(T(L"клик: раскрыть папку · клик по верхней полосе: наверх · колесо: зум · тащить: двигать · Esc: всё", L"click: open folder · click the top bar: up · wheel: zoom · drag: move · Esc: all"),
              RC(rcMap.left + 10 * S, rcMap.bottom - 24 * S, rcMap.right - 10 * S, rcMap.bottom - 4 * S), fSmall.Get(), C_DIM, 0.8f);
     } else {
+        std::stable_sort(sv.labels.begin(), sv.labels.end(), [](const auto& a, const auto& b) { return (a.d - a.c) * (a.a + a.b) > (b.d - b.c) * (b.a + b.b); });  // the widest first
         for (auto& L : sv.labels) {
-            if (count++ > 260) break;
+            if (count++ > (animating ? 110 : 260)) break;  // turned letters are drawn anew every frame
             const Node& n = m.n[L.node];
             if (L.a < 1) {  // centre disc: focus name and size
                 float r = L.b;
@@ -2966,16 +3420,20 @@ void App::Render() {
     struct RenderTimer { App* a; double t0; ~RenderTimer() { a->renderMs = (NowSec() - t0) * 1000; } } timer{this, now};
     double dt = fixedDt > 0 ? fixedDt : (lastFrame ? std::min(0.1, now - lastFrame) : 1 / 60.0);
     lastFrame = now;
+    bub.bar = 36 * S;
+    if (g.lost && !Revive()) { SetTimer(hwnd, 5, 500, nullptr); return; }
     Layout();
     btns.clear();
+    tc.Sweep();
     g.BeginFrame(C_BG);
     // maps (GPU)
-    animating = false;
+    animating = false; fr.aside = !Sync();
     if (rcMap.right > rcMap.left + 4) g.ClearRect(rcMap, C_MAPBG);
     g.GpuTimerBegin();
     if (model && !model->vols.empty() && rcMap.right > rcMap.left + 4) {
+        if (!faceIdle) { faceIdle = true; g.WarmFractal(); SetTimer(hwnd, 6, 40, nullptr); }  // emoji and the fractal get ready before they are asked for
         if (view == 1) {
-            if (!bub.fitted) bub.FitAll(rcMap, true);
+            bub.KeepFit(rcMap);
             animating = bub.Animate(dt);
             { double w0 = NowSec(); bub.Frame(*model, rcMap, hover, sel, hiExt); segWalk = (NowSec() - w0) * 1000; }
             g.DrawCircles(bub.inst.data(), bub.inst.size(), rcMap, hiExt);
@@ -2983,12 +3441,19 @@ void App::Render() {
         } else if (auto* z = Zm()) {
             z->KeepFit(rcMap);
             animating = z->Animate(dt);
+            if (view == 10) { fr.point = NONE; for (auto& [row, node] : foldRows) if (In(row, mx, my)) fr.point = node; }
             // only the galaxy moves by itself, and only while the window is in use
             const bool orbits = view == 7 && gal.pace > 0 && (perfMode || uiTest || !promoPath.empty() || (shotPath.empty() && GetForegroundWindow() == hwnd && !IsIconic(hwnd)));
             if (drag != 16 && graph.Held()) graph.Drop();
             // the graph settles by itself and then rests; on test shots time runs at a fixed pace
             const double step = view == 9 ? (perfMode || !shotPath.empty() ? 1 / 60.0 : dt) : orbits ? dt : 0;
             { double w0 = NowSec(); z->Frame(*model, rcMap, hover, sel, S, step); segWalk = (NowSec() - w0) * 1000; }
+            if (view == 10) {
+                if (fr.newTiles) { g.SetFractal(fr.tiles.data(), fr.tiles.size(), fr.ids.data(), fr.colors.data(), Fractal::TW, Fractal::TH); fr.newTiles = false; }
+                if (fr.close.fresh) { g.SetFractalNear(fr.close.tiles.data(), fr.close.tiles.size(), fr.close.ids.data(), Fractal::DW, Fractal::DH); fr.close.fresh = false; }
+                if (!fr.tiles.empty() && g.DrawFractal(rcMap, fr.View(), C_MAPBG)) animating = true;
+                if (fr.Stale()) SetTimer(hwnd, 5, 1000, nullptr);
+            }
             g.DrawTris(z->tris.data(), z->tris.size(), rcMap, hiExt);
             g.DrawCircles(z->back.data(), z->back.size(), rcMap, NONE);
             g.DrawSegs(z->segs.data(), z->segs.size(), rcMap);
@@ -2997,18 +3462,7 @@ void App::Render() {
             if (orbits && gal.Turning() && !animating && !perfMode && !uiTest && promoPath.empty()) SetTimer(hwnd, 5, 15, nullptr);
         } else if (view == 5) {
             uint32_t root = MapRoot();
-            bool effects = !city.bombs.empty() || !city.debris.empty();
-            if ((city.builtVersion != modelVer || city.root != root) && !effects) {
-                bool first = city.root != root;
-                city.Build(*model, root);
-                city.builtVersion = modelVer;
-                if (first) { city.ResetCamera(); city.yaw = city.gyaw; city.pitch = city.gpitch; city.dist = city.gdist; city.tx = city.gtx; city.ty = city.gty; city.tz = city.gtz; }
-                cityLabelOrder.clear();
-                for (int i = 0; i < (int)city.boxes.size(); i++) cityLabelOrder.push_back(i);
-                auto area = [&](int i) { const BoxInst& b = city.boxes[i].b; return (b.x1 - b.x0) * (b.y1 - b.y0); };
-                std::sort(cityLabelOrder.begin(), cityLabelOrder.end(), [&](int a, int b) { return area(a) > area(b); });
-                if (cityLabelOrder.size() > 4000) cityLabelOrder.resize(4000);
-            }
+            if (!MapReady(root)) animating = true;
             if (bombShot && !bombDone && !city.boxes.empty() && jobs.empty() && !building) {
                 // test: drop a bomb on the building in the middle and freeze the frame just after the blast
                 int p = city.Pick((rcMap.left + rcMap.right) / 2, (rcMap.top + rcMap.bottom) / 2);
@@ -3039,10 +3493,7 @@ void App::Render() {
             else g.DrawArcs(sv.arcs.data(), sv.arcs.size(), rcMap);
         } else {
             uint32_t root = MapRoot();
-            if (tm.builtVersion != modelVer || tm.root != root || tm.bx0 != rcMap.left || tm.by0 != rcMap.top || tm.bx1 != rcMap.right || tm.by1 != rcMap.bottom) {
-                tm.Build(*model, root, rcMap.left, rcMap.top, rcMap.right, rcMap.bottom);
-                tm.builtVersion = modelVer;
-            }
+            if (!MapReady(root)) animating = true;
             g.DrawRects(tm.inst.data(), tm.inst.size(), rcMap, hiExt, 0.85f);
         }
     }
@@ -3052,7 +3503,7 @@ void App::Render() {
     auto* dc = g.dc();
     if (!model && rcMap.right > rcMap.left) {
         dc->FillRectangle(rcMap, g.Brush(0x131518));
-        Text(jobs.empty() ? (elevated ? T(L"Нажмите на диск сверху", L"Click a drive above") : T(L"Нажмите на диск сверху. Для мгновенной индексации через MFT нажмите «⚡ Ускорить» (права администратора)", L"Click a drive above. For instant MFT indexing press “⚡ Boost” (administrator rights)")) : T(L"Индексирую…", L"Indexing…"), rcMap, fC.Get(), C_DIM);
+        Text(jobs.empty() ? (elevated ? T(L"Нажмите на диск сверху", L"Click a drive above") : T(L"Нажмите на диск сверху. Для мгновенной индексации через MFT нажмите «⚡ MFT» (права администратора)", L"Click a drive above. For instant MFT indexing press “⚡ MFT” (administrator rights)")) : T(L"Индексирую…", L"Indexing…"), rcMap, fC.Get(), C_DIM);
     }
     DrawMap();
     MapFrame(rcMap);
@@ -3081,10 +3532,12 @@ void App::Render() {
     if (beforePresent) { g.EndUIOnly(); beforePresent(); g.EndFrame(false); return; }
     if (!shotPath.empty()) {
         shotFrames++;
+        if (!jobs.empty() || building || !model) shotFrames = std::min(shotFrames, 3);  // counts from when the drive is read
         if (shotMx >= 0 && shotFrames > 2) OnMouseMove(rcMap.left + (rcMap.right - rcMap.left) * shotMx, rcMap.top + (rcMap.bottom - rcMap.top) * shotMy);
         bool typesDone;
         { std::lock_guard<std::mutex> lk(typeMu); typesDone = typeQueue.empty(); }
-        bool stable = (shotMx < 0 || shotFrames > 40) && jobs.empty() && !building && model && !animating && (typesDone || shotFrames > 200);
+        if (shotZoom > 0 && shotFrames == 60 && Zm()) Zm()->ZoomAt(shotZoom, rcMap.left + (rcMap.right - rcMap.left) * shotMx, rcMap.top + (rcMap.bottom - rcMap.top) * shotMy, rcMap);
+        bool stable = (shotMx < 0 || shotFrames > (shotZoom > 0 ? 160 : 40)) && jobs.empty() && !building && model && !animating && (typesDone || shotFrames > 200);
         if (stable || shotFrames > 400) {
             g.Snapshot(shotPath.c_str());
             g.EndFrame(false);
@@ -3101,7 +3554,25 @@ void App::Render() {
     segUi = (p0 - u0) * 1000;
     g.EndFrame(!perfMode);
     segPresent = (NowSec() - p0) * 1000;
-    if (animating || filterFocus || filterActive) Invalidate();
+    if (animating || filterActive || g.lost) { if (g.occluded) SetTimer(hwnd, 5, 100, nullptr); else Invalidate(); }
+    else if (filterFocus) SetTimer(hwnd, 7, 530 - GetTickCount64() % 530 + 5, nullptr);  // the caret blinks
+}
+
+// The graphics driver was updated, reset or crashed: everything on the card is gone and is made again.
+bool App::Revive() {
+    for (auto& b : faceSheet) b.Reset();
+    faceRt.Reset(); faceFmt.Reset(); faceDc = nullptr; faceNext = 0; faceBad = faceIdle = false;
+    tc.Clear();
+    triOpen.Reset(); triClosed.Reset();
+    g.Drop();
+    g = Gfx{};
+    if (!lostAt) lostAt = NowSec();
+    if (!g.Init(hwnd, NowSec() - lostAt > 10)) { g.lost = true; return false; }  // the card needs a moment; without it for good the processor draws
+    lostAt = 0;
+    CreateFonts();
+    city.staticDirty = true;
+    fr.newTiles = !fr.tiles.empty(); fr.close.fresh = !fr.close.tiles.empty();
+    return true;
 }
 
 void App::RunUiTest() {
@@ -3113,6 +3584,16 @@ void App::RunUiTest() {
         for (auto& b : btns) if (b.id == id) { OnMouseDown((b.r.left + b.r.right) / 2, (b.r.top + b.r.bottom) / 2, dbl); OnMouseUp((b.r.left + b.r.right) / 2, (b.r.top + b.r.bottom) / 2); return true; }
         return false;
     };
+    for (int v : {0, 5, 10}) {
+        view = v; Layout(); for (int i = 0; i < 40; i++) Render();
+        const uint32_t before = g.width;
+        std::vector<uint8_t> px;
+        auto lit = [&] { beforePresent = [&] { g.ReadPixels(px); }; Render(); beforePresent = nullptr; size_t c = 0; for (size_t i = 0; i + 3 < px.size(); i += 4) c += px[i] + px[i + 1] + px[i + 2] > 120; return c; };
+        const size_t was = lit(); g.lost = true; for (int i = 0; i < 60; i++) { Render(); if (v == 10) Sleep(20); }
+        const size_t now = lit();
+        wchar_t w[160]; _snwprintf_s(w, _TRUNCATE, L"%s graphics device lost and made again in view %d: %zu lit pixels, %zu after", was && now > was * 0.9 && now < was * 1.1 && before == g.width ? L"ok" : L"FAILED", v, was, now);
+        step(w);
+    }
     view = 0; leftTab = 0; Render();
     float rh = RowH();
     auto rowY = [&](int r) { return rcList.top + HdrH() + rh * r + rh / 2; };
@@ -3176,7 +3657,7 @@ void App::RunUiTest() {
         OnKey(VK_ESCAPE); for (int f = 0; f < 40; f++) { city.Animate(0.03); Render(); }
         step(L"city: orbit, zoom, hover, fly, bomb animation, reset");
     }
-    for (int vv : {B_VIEW6, B_VIEW7, B_VIEW8, B_VIEW9}) {
+    for (int vv : {B_VIEW6, B_VIEW7, B_VIEW8, B_VIEW9, B_VIEW10}) {
         clickBtn(vv); Render();
         ZoomMap& z = *Zm();
         float qx = (rcMap.left + rcMap.right) / 2, qy = (rcMap.top + rcMap.bottom) / 2;
@@ -3187,7 +3668,11 @@ void App::RunUiTest() {
         OnKey(VK_BACK); for (int f = 0; f < 30; f++) { z.Animate(0.03); Render(); }
         for (int r = 1; r < 6; r++) { OnMouseDown(rcList.left + 150 * S, rowY(r), false); OnMouseUp(rcList.left + 150 * S, rowY(r)); for (int f = 0; f < 10; f++) { z.Animate(0.05); Render(); } }
         OnKey(VK_ESCAPE); for (int f = 0; f < 30; f++) { z.Animate(0.03); Render(); }
-        step(vv == B_VIEW6 ? L"ltree: zoom, pan, hover, fly, back, rows, esc" : vv == B_VIEW7 ? L"galaxy: same" : vv == B_VIEW8 ? L"glass: same" : L"graph: same");
+        step(vv == B_VIEW6 ? L"ltree: zoom, pan, hover, fly, back, rows, esc" : vv == B_VIEW7 ? L"galaxy: same" : vv == B_VIEW8 ? L"glass: same" : vv == B_VIEW9 ? L"graph: same" : L"fractal: same");
+        if (vv == B_VIEW10) {
+            for (int id : {B_SHAPE0, B_SHAPE2, B_SHAPE1}) { clickBtn(id); for (int f = 0; f < 20; f++) { z.Animate(0.05); Render(); } }
+            step(L"fractal: three shapes");
+        }
     }
     {
         // the graph: every kind of dot is pulled about, opened and closed, with and without emoji
@@ -3233,6 +3718,16 @@ void App::RunUiTest() {
     std::wstring path = exe; path = path.substr(0, path.find_last_of(L'\\') + 1) + L"uitest.txt";
     FILE* f = nullptr; _wfopen_s(&f, path.c_str(), L"w, ccs=UTF-8");
     if (f) { fputws(log.c_str(), f); fclose(f); }
+    // WT_SOAK=n: the whole round n times; memory and handles must stop growing
+    static int left = getenv("WT_SOAK") ? atoi(getenv("WT_SOAK")) : 0, round = 0;
+    if (left > 0) {
+        PROCESS_MEMORY_COUNTERS_EX pm{sizeof(pm)}; K32GetProcessMemoryInfo(GetCurrentProcess(), (PROCESS_MEMORY_COUNTERS*)&pm, sizeof(pm));
+        DWORD handles = 0; GetProcessHandleCount(GetCurrentProcess(), &handles);
+        std::wstring s = path.substr(0, path.find_last_of(L'\\') + 1) + L"soak.txt";
+        _wfopen_s(&f, s.c_str(), round ? L"a" : L"w");
+        if (f) { fprintf(f, "round %d private %zu MB handles %lu gdi %lu user %lu\n", ++round, pm.PrivateUsage >> 20, handles, GetGuiResources(GetCurrentProcess(), GR_GDIOBJECTS), GetGuiResources(GetCurrentProcess(), GR_USEROBJECTS)); fclose(f); }
+        if (--left) { RunUiTest(); return; }
+    }
     PostMessageW(hwnd, WM_CLOSE, 0, 0);
 }
 
@@ -3395,11 +3890,11 @@ void App::RunPerf() {
     stats(L"  walk+pack", tw); stats(L"  ui+labels (d2d)", tu); stats(L"  present", tp);
     _snwprintf_s(b, _TRUNCATE, L"bubbles overview: %zu circles\n", bub.inst.size()); out += b;
     stats(L"bubbles: pan overview", t); t.clear();
-    for (int vv : {6, 7, 8, 9}) {
+    for (int vv : {6, 7, 8, 9, 10}) {
         view = vv; Layout();
         ZoomMap& z = *Zm();
         z.Reset(BubbleRoot()); z.FitAll(rcMap, true);
-        const wchar_t* nm = vv == 6 ? L"ltree" : vv == 7 ? L"galaxy" : vv == 8 ? L"glass" : L"graph";
+        const wchar_t* nm = vv == 6 ? L"ltree" : vv == 7 ? L"galaxy" : vv == 8 ? L"glass" : vv == 9 ? L"graph" : L"fractal";
         double w0 = NowSec(); int first = 0;
         do { Render(); first++; } while (z.needMore && first < 2000);
         _snwprintf_s(b, _TRUNCATE, L"%s: overview laid out in %.0f ms over %d frames, %zu folders, %zu shapes\n", nm, (NowSec() - w0) * 1000, first, z.Cached(), z.segs.size() + z.circles.size() + z.back.size() + z.tris.size()); out += b;
@@ -3408,6 +3903,21 @@ void App::RunPerf() {
         stats((std::wstring(nm) + L": overview").c_str(), t); t.clear();
         for (int i = 0; i < 300; i++) { z.ZoomAt(i < 200 ? 1.03 : 0.95, (rcMap.left + rcMap.right) / 2 + 40, (rcMap.top + rcMap.bottom) / 2 - 60, rcMap); Render(); t.push_back(renderMs); }
         stats((std::wstring(nm) + L": continuous zoom").c_str(), t); t.clear();
+        if (vv == 10) {
+            _snwprintf_s(b, _TRUNCATE, L"fractal: %zu files laid out in %.0f ms, shader ready in %.0f ms, GPU %.2f ms, scale %.2f\n", fr.tiles.size(), fr.buildMs, g.fracCompileMs, g.gpuMs, g.fracScale); out += b;
+            z.FitAll(rcMap, true);
+            for (int i = 0; i < 200; i++) { z.Pan(3, 1); Render(); t.push_back(renderMs); }
+            _snwprintf_s(b, _TRUNCATE, L"fractal: turning, GPU %.2f ms, scale %.2f\n", g.gpuMs, g.fracScale); out += b;
+            stats(L"fractal: turning", t); t.clear();
+        }
+        if (vv != 9) continue;
+        const bool was = graph.Fun();  // the same with emoji, right into the root and out again
+        graph.SetFun(true); z.FitAll(rcMap, true); Render();
+        _snwprintf_s(b, _TRUNCATE, L"emoji: all pictures ready in %.0f ms, first frame %.1f ms\n", faceMs, renderMs); out += b;
+        double wx, wy, ws; z.WorldOf(*model, BubbleRoot(), wx, wy, ws);
+        for (int i = 0; i < 400; i++) { z.ZoomAt(i < 200 ? 1.045 : 1 / 1.045, (float)((wx - z.camX) * z.camS + (rcMap.left + rcMap.right) / 2), (float)((wy - z.camY) * z.camS + (rcMap.top + rcMap.bottom) / 2), rcMap); Render(); t.push_back(renderMs); }
+        stats(L"emoji: zoom in and out", t); t.clear();
+        graph.SetFun(was);
     }
     view = 3; Layout(); sv.Reset(BubbleRoot());
     for (int i = 0; i < 200; i++) { if (i % 40 == 0 && !sv.hits.empty()) { sv.ZoomTo(*model, sv.hits[std::min<size_t>(sv.hits.size() - 1, 3)].node); } sv.Animate(1 / 60.0); Render(); t.push_back(renderMs); }
@@ -3458,16 +3968,43 @@ void App::RunPerf() {
 }
 
 // ================= input =================
+void App::SetView(int v) {
+    ClosePath();
+    view = v; filterFocus = false; hover = NONE;
+    if (model) model->Warm();
+    Layout();
+    if ((v == 3 || v == 4) && sel != NONE && model) sv.ZoomTo(*model, model->IsDir(sel) ? sel : model->n[sel].parent);
+    if (v == 1 && sel != NONE && model) bub.FitAll(rcMap, true);
+    SaveSettings();
+    Invalidate();
+}
+
+// The menu key and Shift+F10: the menu of the selected item, next to its row when it is on screen.
+void App::KeyMenu() {
+    if (!model || sel == NONE || sel == 0) return;
+    float x = (rcMap.left + rcMap.right) / 2, y = (rcMap.top + rcMap.bottom) / 2;
+    if (view != 2) {
+        const int r = leftTab == 0 ? RowOf(sel) - treeTop : fileSel - fileTop;
+        if (r >= 0 && r < VisibleRows()) { x = rcList.left + 60 * S; y = rcList.top + HdrH() + (r + 1) * RowH(); }
+    }
+    POINT pt{(LONG)x, (LONG)y};
+    ClientToScreen(hwnd, &pt);
+    ContextMenu(sel, pt);
+    Invalidate();
+}
+
 void App::OnMouseDown(float x, float y, bool dbl) {
-    if (pathEdit && GetFocus() == pathEdit && !testRun) SetFocus(hwnd);
+    ClosePath();
     downX = x; downY = y; panMoved = false;
     SetCapture(hwnd);
     for (auto& b : btns) {
         if (!In(b.r, x, y)) continue;
+        if (b.id != B_TAB_FILES) filterFocus = false;
         if (b.id >= 1000) {
             size_t i = (size_t)(b.id - 1000);
-            if (i < crumbChain.size() && model) { uint32_t n = crumbChain[i]; sel = n; Reveal(n, true); }
+            if (i < crumbChain.size() && model && crumbChain[i] < model->n.size() && model->Live(crumbChain[i])) Reveal(crumbChain[i], true);
         } else if (b.id >= B_DRIVE) {
+            if (b.id - B_DRIVE >= (int)drives.size()) break;
             auto& d = drives[b.id - B_DRIVE];
             std::wstring root = std::wstring(1, d.letter) + L":\\";
             bool scanned = false;
@@ -3483,37 +4020,33 @@ void App::OnMouseDown(float x, float y, bool dbl) {
                 break;
             case B_ELEVATE: Elevate(); break;
             case B_UPDATE: InstallUpdate(); break;
+            case B_PATH: EditPath(); break;
+            case B_PATHCOPY: if (model && sel != NONE) CopyPath(sel); break;
             case B_LANG: {
                 g_en = !g_en;
                 g_pcName = T(L"Этот компьютер", L"This PC");
-                tc.map.clear();
-                { std::lock_guard<std::mutex> lk(typeMu); typeNames.clear(); typeAsked.clear(); typeQueue.clear(); }
-                SetWindowTextW(hwnd, elevated ? T(L"WarpTree  (администратор · MFT)", L"WarpTree  (administrator · MFT)") : L"WarpTree");
-                if (model && !building) RequestBuild();  // renames the virtual root
+                tc.Clear();
+                { std::lock_guard<std::mutex> lk(typeMu); typeNames.clear(); typeAsked.clear(); typeQueue.clear(); typeTongue++; }
+                SetWindowTextW(hwnd, (std::wstring(L"WarpTree ") + WT_VERSION_W + (elevated ? T(L"  (администратор · MFT)", L"  (administrator · MFT)") : L"")).c_str());
+                if (model || building) RequestBuild();  // renames the virtual root
                 SaveSettings();
             } break;
             case B_PACE0: case B_PACE1: case B_PACE2: gal.pace = b.id - B_PACE0; SaveSettings(); break;
             case B_FUN: graph.SetFun(!graph.Fun()); SaveSettings(); break;
-            case B_VIEW6: case B_VIEW7: case B_VIEW8: case B_VIEW9:
-                view = b.id == B_VIEW6 ? 6 : b.id == B_VIEW7 ? 7 : b.id == B_VIEW8 ? 8 : 9; Layout();
-                SaveSettings();
-                break;
-            case B_VIEW5:
-                view = 5; Layout();
-                SaveSettings();
-                break;
-            case B_VIEW3: case B_VIEW4:
-                view = b.id == B_VIEW3 ? 3 : 4; Layout();
-                if (sel != NONE && model) sv.ZoomTo(*model, model->IsDir(sel) ? sel : model->n[sel].parent);
-                SaveSettings();
-                break;
-            case B_VIEW0: case B_VIEW1: case B_VIEW2:
-                view = b.id - B_VIEW0; Layout();
-                if (view == 1 && sel != NONE && model) { bub.FitAll(rcMap, true); }
-                SaveSettings();
-                break;
+            case B_SHAPE0: case B_SHAPE1: case B_SHAPE2: fr.SetShape(b.id - B_SHAPE0); SaveSettings(); Invalidate(); break;
+            case B_VIEW0: case B_VIEW1: case B_VIEW2: SetView(b.id - B_VIEW0); break;
+            case B_VIEW3: SetView(3); break;
+            case B_VIEW4: SetView(4); break;
+            case B_VIEW5: SetView(5); break;
+            case B_VIEW6: SetView(6); break;
+            case B_VIEW7: SetView(7); break;
+            case B_VIEW8: SetView(8); break;
+            case B_VIEW9: SetView(9); break;
+            case B_VIEW10: SetView(10); break;
             default:
-                if (b.id >= B_LEGEND && b.id < B_LEGEND + (int)legend.size()) {
+                if (view == 10 && b.id >= B_LEGEND && b.id < B_LEGEND + 8) {
+                    if (const size_t i = b.id - B_LEGEND; i < fr.groups.size()) FlyMap(fr.groups[i].node);
+                } else if (b.id >= B_LEGEND && b.id < B_LEGEND + (int)legend.size()) {
                     const int e = legend[b.id - B_LEGEND].first;
                     if (typeSel == e) { typeSel = -1; hiExt = NONE; } else { typeSel = e; hiExt = (uint32_t)e; }
                 }
@@ -3529,12 +4062,20 @@ void App::OnMouseDown(float x, float y, bool dbl) {
         Invalidate();
         return;
     }
+    filterFocus = false;
     float splitHit = 5 * S;
     if (view == 0 && std::fabs(x - (rcLeft.right + 2 * S)) < splitHit && y > rcLeft.top && y < rcLeft.bottom) { drag = 1; return; }
     if (view == 0 && std::fabs(y - (rcLeft.bottom + 2 * S)) < splitHit) { drag = 2; return; }
     if (Side() && std::fabs(x - (rcLeft.right + 2 * S)) < splitHit) { drag = 3; return; }
     filterFocus = In(rcFilter, x, y);
-    if (filterFocus) { Invalidate(); return; }
+    if (filterFocus) {  // the caret goes to the letter that was clicked
+        filterCaret = filter.size(); caretFor = filter;
+        if (IDWriteTextLayout* l = g.dw() && !filter.empty() ? tc.Get(g.dw(), fL.Get(), filter.data(), (UINT32)filter.size(), 100000, rcFilter.bottom - rcFilter.top) : nullptr) {
+            BOOL after = FALSE, inside = FALSE; DWRITE_HIT_TEST_METRICS q{};
+            if (SUCCEEDED(l->HitTestPoint(x - rcFilter.left - 8 * S + filterShift, 5, &after, &inside, &q))) filterCaret = std::min(filter.size(), (size_t)q.textPosition + (after ? q.length : 0));
+        }
+        Invalidate(); return;
+    }
     // list header: sort or column resize
     if (view != 2 && In(rcList, x, y) && y < rcList.top + HdrH()) {
         if (leftTab == 0) {
@@ -3552,8 +4093,8 @@ void App::OnMouseDown(float x, float y, bool dbl) {
         return;
     }
     // scrollbars
-    if (view != 2 && In(rcList, x, y) && x > rcList.right - 10 * S) { drag = leftTab == 0 ? 4 : 7; OnMouseMove(x, y); return; }
-    if (view == 0 && In(rcTypes, x, y) && x > rcTypes.right - 10 * S) { drag = 6; OnMouseMove(x, y); return; }
+    if (view != 2 && In(rcList, x, y) && x > rcList.right - 10 * S && (int)(leftTab == 0 ? rows.size() : fileRows.size()) > VisibleRows()) { drag = leftTab == 0 ? 4 : 7; OnMouseMove(x, y); return; }
+    if (view == 0 && model && In(rcTypes, x, y) && x > rcTypes.right - 10 * S && (float)model->exts.size() * RowH() > rcTypes.bottom - rcTypes.top - 6 * S - HdrH()) { drag = 6; OnMouseMove(x, y); return; }
     if (view != 2 && In(rcList, x, y)) {
         focusArea = 0;
         int r = (int)((y - rcList.top - HdrH()) / RowH());
@@ -3561,16 +4102,18 @@ void App::OnMouseDown(float x, float y, bool dbl) {
             int ri = treeTop + r;
             if (ri < 0 || ri >= (int)rows.size()) return;
             const Row& row = rows[ri];
+            const uint32_t node = row.node;
             float ex = rcList.left + 6 * S + row.depth * 16 * S;
-            if (x >= ex - 2 * S && x < ex + 14 * S) { const uint32_t node = row.node; Toggle(ri); picked.clear(); sel = selectionAnchor = node; return; }
+            if (x >= ex - 2 * S && x < ex + 14 * S) { Toggle(ri); picked.clear(); sel = selectionAnchor = node; return; }
             SelectRow(ri);
-            if (dbl) { if (model->IsDir(row.node)) Toggle(ri); else OpenItem(row.node); }
+            if (dbl) { if (model->IsDir(node)) Toggle(ri); else if (sel == node) OpenItem(node); }  // Ctrl may have taken it off the selection
             if (Side() && !dbl) FlyMap(sel);
         } else {
             int ri = fileTop + r;
             if (ri < 0 || ri >= (int)fileRows.size()) return;
+            const uint32_t node = fileRows[ri];
             SelectRow(ri);
-            if (dbl) { if (model->IsDir(sel)) Reveal(sel, true); else OpenItem(sel); }
+            if (dbl && sel == node) { if (model->IsDir(node)) Reveal(node, true); else OpenItem(node); }  // Ctrl may have taken it off: then another file is the current one
             if (Side()) FlyMap(sel);
         }
         Invalidate();
@@ -3582,8 +4125,7 @@ void App::OnMouseDown(float x, float y, bool dbl) {
         if (r < 0) return;
         int e = typeTop + r;
         if (e >= 0 && e < (int)model->exts.size()) {
-            if (typeSel == e) { typeSel = -1; hiExt = NONE; } else { typeSel = e; hiExt = (uint32_t)e; }
-            if (dbl && leftTab == 1) {}
+            if (typeSel == e && !dbl) { typeSel = -1; hiExt = NONE; } else { typeSel = e; hiExt = (uint32_t)e; }
             if (dbl) {
                 leftTab = 1; filter = L"*." + model->exts[e].name;
                 if (allFiles.empty()) BuildAllFiles();
@@ -3612,7 +4154,7 @@ void App::OnMouseDown(float x, float y, bool dbl) {
             drag = 15;
             if (view == 9 && dbl && graph.Toggle(x, y)) { drag = 0; if (uint32_t n = hover; n != NONE) Reveal(n, false); }
             else if (view == 9 && !dbl && graph.Grab(x, y)) drag = 16;
-            else if (dbl) { uint32_t n = z->Pick(x, y); if (n != NONE) { Reveal(n, false); if (!model->IsDir(n)) OpenItem(n); else z->FlyTo(*model, n, rcMap); } drag = 0; }
+            else if (dbl) { uint32_t n = z->Pick(x, y); if (n != NONE) { Reveal(n, false); if (view == 10 && fr.DiveTowards(*model, n)) {} else if (!model->IsDir(n)) OpenItem(n); else z->FlyTo(*model, n, rcMap); } drag = 0; }
         } else if (view == 5) {
             drag = (GetKeyState(VK_SHIFT) & 0x8000) ? 14 : 13;  // orbit, or pan with Shift
             if (drag == 13) { city.SetPivot(x, y); city.velYaw = city.velPitch = 0; city.dragging = true; lastDragMove = NowSec(); }
@@ -3728,7 +4270,9 @@ void App::OnMouseMove(float x, float y) {
         if (hr != hoverRow || ht != hoverType) { hoverRow = hr; hoverType = ht; Invalidate(); }
     }
     uint32_t nh = NONE;
-    if (model && In(rcMap, x, y)) {
+    const bool onPath = view != 0 && view != 2 && In(rcPath, x, y);
+    if (onPath || (view != 0 && view != 2 && In(rcPath, px, py))) Invalidate();
+    if (model && In(rcMap, x, y) && !onPath) {
         if (view == 1) { int h = bub.HitDrawn(x, y); if (h >= 0) nh = bub.drawn[h].node; }
         else if (view == 5) { int p = city.Pick(x, y); if (p >= 0) nh = city.boxes[p].node; }
         else if (auto* z = Zm()) nh = z->Pick(x, y);
@@ -3737,7 +4281,7 @@ void App::OnMouseMove(float x, float y) {
     }
     bool overToolbar = In(rcTool, x, y);
     // the card at the cursor and the buttons on the map follow the mouse
-    if (Zm() && model && In(rcMap, x, y) && (nh != NONE || view == 7 || view == 9)) Invalidate();
+    if (Zm() && model && In(rcMap, x, y) && (nh != NONE || view == 7 || view >= 9)) Invalidate();
     if (nh != hover || overToolbar) { hover = nh; if (nh != NONE) status.clear(); Invalidate(); }
     // cursor
     LPCWSTR cur = IDC_ARROW;
@@ -3747,12 +4291,15 @@ void App::OnMouseMove(float x, float y) {
         float cx = rcList.left;
         for (int c = 0; c < 9; c++) { cx += colW[c] * S; if (std::fabs(x - cx) < 4 * S) cur = IDC_SIZEWE; }
     } else if (In(rcFilter, x, y)) cur = IDC_IBEAM;
+    if (onPath) { cur = IDC_ARROW; for (auto& b : btns) if (In(b.r, x, y)) { cur = b.id == B_PATH ? IDC_IBEAM : IDC_HAND; break; } }
     if (spaceDown && In(rcMap, x, y) && view != 0 && view != 2) cur = IDC_HAND;
     SetCursor(LoadCursorW(nullptr, cur));
 }
 
 void App::OnWheel(float x, float y, int delta) {
-    int lines = -delta / 40;
+    // touchpads and fine wheels send many small steps: the rest is kept for the next one
+    if ((delta > 0) != (wheelRest > 0)) wheelRest = 0;
+    auto steps = [&](int unit) { wheelRest += delta; const int n = wheelRest / unit; wheelRest -= n * unit; return n; };
     if (view == 1 && In(rcMap, x, y)) {
         bub.ZoomAt(std::pow(1.0018, delta), x, y, rcMap);
         Invalidate();
@@ -3763,18 +4310,22 @@ void App::OnWheel(float x, float y, int delta) {
     if (view == 4 && In(rcMap, x, y)) { sv.ZoomAt(std::pow(1.0025, delta), x, rcMap); Invalidate(); return; }
     if (view == 3 && In(rcMap, x, y) && model) {
         // wheel up dives into the segment under the cursor, wheel down climbs out
-        if (delta > 0) { int h = sv.Hit(x, y); if (h >= 0 && model->IsDir(sv.hits[h].node) && sv.hits[h].node != sv.focus) sv.ZoomTo(*model, sv.hits[h].node); }
+        const int turn = steps(120);
+        if (!turn) return;
+        if (turn > 0) { int h = sv.Hit(x, y); if (h >= 0 && model->IsDir(sv.hits[h].node) && sv.hits[h].node != sv.focus) sv.ZoomTo(*model, sv.hits[h].node); }
         else if (sv.focus != sv.root && sv.focus != NONE) { uint32_t p = model->n[sv.focus].parent; if (p != NONE) sv.ZoomTo(*model, p); }
         Invalidate();
         return;
     }
-    if (In(rcList, x, y) || (view != 2 && In(rcLeft, x, y))) {
+    const int lines = -steps(40);
+    if (view != 2 && (In(rcList, x, y) || In(rcLeft, x, y))) {
         if (leftTab == 0) treeTop = std::max(0, treeTop + lines); else fileTop = std::max(0, fileTop + lines);
     } else if (In(rcTypes, x, y)) typeTop = std::max(0, typeTop + lines);
     Invalidate();
 }
 
 void App::OnRightClick(float x, float y) {
+    ClosePath();
     if (!model) return;
     uint32_t node = NONE;
     if (view != 2 && In(rcList, x, y) && y > rcList.top + HdrH()) {
@@ -3798,21 +4349,40 @@ void App::OnRightClick(float x, float y) {
     Invalidate();
 }
 
-void App::OnChar(wchar_t c) {
-    if (!filterFocus) return;
-    if (c == 8) { if (!filter.empty()) filter.pop_back(); }
-    else if (c == 27) { filterFocus = false; }
-    else if (c == 13) { filterFocus = false; }
-    else if (c == 1) { filter.clear(); }  // Ctrl+A clears for quick retyping
-    else if (c == 22) {  // Ctrl+V
-        if (OpenClipboard(hwnd)) {
-            if (HANDLE h = GetClipboardData(CF_UNICODETEXT)) { if (auto* p = (wchar_t*)GlobalLock(h)) { filter += p; GlobalUnlock(h); } }
-            CloseClipboard();
-        }
-    } else if (c >= 32) filter += c;
-    else return;
+void App::FilterChanged() {
+    caretFor = filter;
     if (model) { if (allFiles.empty()) BuildAllFiles(); ApplyFilter(); }
     Invalidate();
+}
+
+void App::OnChar(wchar_t c) {
+    if (!filterFocus) return;
+    if (caretFor != filter) { filterCaret = filter.size(); caretFor = filter; }
+    auto put = [&](std::wstring_view s) { filter.insert(filterCaret, s); filterCaret += s.size(); };
+    if (c == 8) {
+        if (!filterCaret) return;
+        const size_t n = filterCaret > 1 && IS_LOW_SURROGATE(filter[filterCaret - 1]) && IS_HIGH_SURROGATE(filter[filterCaret - 2]) ? 2 : 1;
+        filterCaret -= n;
+        filter.erase(filterCaret, n);
+    }
+    else if (c == 27 || c == 13) { filterFocus = false; Invalidate(); return; }
+    else if (c == 1) { filter.clear(); filterCaret = 0; }  // Ctrl+A clears for quick retyping
+    else if (c == 22) {  // Ctrl+V: the first line, without what cannot be seen
+        std::wstring s;
+        if (OpenClipboard(hwnd)) {
+            if (HANDLE h = GetClipboardData(CF_UNICODETEXT)) {
+                if (auto* p = (wchar_t*)GlobalLock(h)) {
+                    for (; *p && s.size() < 1000 && !((*p == L'\n' || *p == L'\r') && !s.empty()); p++) if (*p >= 32) s += *p;
+                    GlobalUnlock(h);
+                }
+            }
+            CloseClipboard();
+        }
+        if (s.empty()) return;
+        put(s);
+    } else if (c >= 32 && c != 127) put({&c, 1});
+    else return;
+    FilterChanged();
 }
 
 void App::OnKey(WPARAM vk) {
@@ -3826,18 +4396,25 @@ void App::OnKey(WPARAM vk) {
         Invalidate(); return;
     }
     if (filterFocus) {
-        if (vk == VK_DOWN) { filterFocus = false; SelectRow(0); }
+        if (caretFor != filter) { filterCaret = filter.size(); caretFor = filter; }
+        const size_t n = filter.size();
+        auto pair = [&](size_t at) { return at > 0 && at < n && IS_LOW_SURROGATE(filter[at]) && IS_HIGH_SURROGATE(filter[at - 1]); };
+        switch (vk) {
+        case VK_DOWN: filterFocus = false; SelectRange(0, false, false); break;
+        case VK_LEFT: if (filterCaret) { filterCaret--; if (pair(filterCaret)) filterCaret--; } break;
+        case VK_RIGHT: if (filterCaret < n) { filterCaret++; if (pair(filterCaret)) filterCaret++; } break;
+        case VK_HOME: filterCaret = 0; break;
+        case VK_END: filterCaret = n; break;
+        case VK_DELETE: if (filterCaret < n) { filter.erase(filterCaret, pair(filterCaret + 1) ? 2 : 1); FilterChanged(); } break;
+        }
+        Invalidate();
         return;
     }
     if (vk == VK_F5) { if (model && sel != NONE) { int v = model->VolumeOf(sel); if (v >= 0) StartScan(model->vols[v].root); } else if (model) for (size_t v = 0; v < model->vols.size(); v++) StartScan(model->vols[v].root); return; }
-    if (vk == '1' && ctrl) { view = 0; Invalidate(); return; }
-    if (vk == '2' && ctrl) { view = 1; Layout(); Invalidate(); return; }
-    if (vk == '3' && ctrl) { view = 2; Invalidate(); return; }
-    if (vk == '4' && ctrl) { view = 3; Layout(); Invalidate(); return; }
-    if (vk == '5' && ctrl) { view = 4; Layout(); Invalidate(); return; }
-    if (vk == '6' && ctrl) { view = 5; Layout(); Invalidate(); return; }
-    if (vk >= '7' && vk <= '9' && ctrl) { view = 6 + (int)(vk - '7'); Layout(); Invalidate(); return; }
-    if (vk == '0' && ctrl) { view = 9; Layout(); Invalidate(); return; }
+    if (ctrl && vk >= '1' && vk <= '9') { SetView((int)(vk - '1')); return; }
+    if (ctrl && vk == '0') { SetView(9); return; }
+    if (ctrl && vk == VK_OEM_MINUS) { SetView(10); return; }
+    if (vk == VK_APPS) { KeyMenu(); return; }
     if (!model) return;
     if (vk == 'A' && ctrl) {
         picked.clear();
@@ -3847,6 +4424,7 @@ void App::OnKey(WPARAM vk) {
         Invalidate(); return;
     }
     if (view == 7 && vk == 'P') { gal.pace = gal.pace ? 0 : 1; SaveSettings(); Invalidate(); return; }
+    if (view == 10 && vk == 'M' && !ctrl) { fr.SetShape((fr.shape + 1) % 3); SaveSettings(); Invalidate(); return; }
     if (view == 9 && vk == 'E' && !ctrl) { graph.SetFun(!graph.Fun()); SaveSettings(); Invalidate(); return; }
     if (auto* z = Zm(); z && (vk == VK_BACK || vk == VK_ESCAPE)) {
         z->KeepFit(rcMap);
@@ -3875,6 +4453,11 @@ void App::OnKey(WPARAM vk) {
             bub.FlyTo(*model, p, rcMap);
         }
         Invalidate(); return;
+    }
+    if ((view == 0 || view == 2) && vk == VK_BACK && sel != NONE && sel != 0) {  // the tiles: one folder up
+        const uint32_t p = model->n[sel].parent;
+        if (p != NONE && p != 0) Reveal(p, false);
+        return;
     }
     if (sel != NONE && vk == VK_DELETE) { DeleteSelection(shift); return; }
     if (sel != NONE && vk == 'C' && ctrl) { CopyPath(sel); return; }
@@ -3916,6 +4499,7 @@ void App::OnKey(WPARAM vk) {
 // ================= window =================
 static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     App* a = g_app;
+    if (a && msg == WM_INITMENUPOPUP && a->shellSub && (HMENU)wp == a->shellSub && a->fillShellSub) { auto fill = std::move(a->fillShellSub); a->fillShellSub = nullptr; fill(); }
     if (a && (a->cm3 || a->cm2) && (msg == WM_INITMENUPOPUP || msg == WM_DRAWITEM || msg == WM_MEASUREITEM || msg == WM_MENUCHAR)) {
         LRESULT r = 0;
         if (a->cm3 && SUCCEEDED(a->cm3->HandleMenuMsg2(msg, wp, lp, &r))) return r;
@@ -3933,6 +4517,15 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             SetTextColor((HDC)wp, RGB(231,234,240)); SetBkColor((HDC)wp, RGB(20,23,29));
             static HBRUSH background = CreateSolidBrush(RGB(20,23,29)); return (LRESULT)background;
         }
+        break;
+    case WM_DRIVES:
+        if (a) { std::unique_ptr<std::vector<Drive>> d((std::vector<Drive>*)lp); if (wp != a->drivesAsked) return 0; a->drives = std::move(*d); a->btns.clear(); a->RefreshDisks(); a->Invalidate(); }
+        return 0;
+    case WM_DEVICECHANGE:  // a stick or a drive came or went
+        if (a && (wp == 0x0007 || wp == 0x8000 || wp == 0x8004)) SetTimer(h, 8, 700, nullptr);
+        return TRUE;
+    case WM_CONTEXTMENU:
+        if (a && (int)lp == -1) { a->KeyMenu(); return 0; }
         break;
     case WM_PATHCHECK: if (a) a->OnPathCheck((PathCheck*)lp); else delete (PathCheck*)lp; return 0;
     case WM_SIZE: if (a && wp != SIZE_MINIMIZED) { a->g.Resize(LOWORD(lp), HIWORD(lp)); a->Invalidate(); } return 0;
@@ -3978,7 +4571,7 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_MOUSELEAVE: if (a) { a->hover = NONE; a->mx = a->my = -1000; a->Invalidate(); } return 0;
     case WM_SETCURSOR: if (LOWORD(lp) == HTCLIENT) return TRUE; break;
     case WM_MOUSEWHEEL: if (a) { POINT p{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)}; ScreenToClient(h, &p); a->OnWheel((float)p.x, (float)p.y, GET_WHEEL_DELTA_WPARAM(wp)); } return 0;
-    case WM_XBUTTONUP: if (a && a->Side()) a->OnKey(VK_BACK); return TRUE;
+    case WM_XBUTTONUP: if (a) { a->filterFocus = false; a->OnKey(VK_BACK); } return TRUE;
     case WM_KEYDOWN:
         if (a && wp == VK_SPACE && !a->filterFocus) {
             if (!a->spaceDown) { a->spaceDown = true; POINT pt; GetCursorPos(&pt); ScreenToClient(h, &pt); a->OnMouseMove((float)pt.x, (float)pt.y); }
@@ -3990,37 +4583,118 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         if (a && wp == VK_SPACE) { a->spaceDown = false; if (a->drag == 20 && !a->midDown) { a->drag = 0; ReleaseCapture(); } a->Invalidate(); }
         return 0;
     case WM_KILLFOCUS: if (a) a->spaceDown = false; break;
+    case WM_SETFOCUS: if (a && a->pathEditing && a->pathEdit) { SetFocus(a->pathEdit); return 0; } break;
     case WM_CHAR: if (a) a->OnChar((wchar_t)wp); return 0;
-    case WM_TIMER: if (a) { if (wp == 2) a->Render(); else if (wp == 3) a->BackgroundTick(); else if (wp == 4) { a->BumpMap(true); a->Invalidate(); } else { if (wp == 5) KillTimer(h, 5); a->Invalidate(); } } return 0;
-    case WM_ACTIVATE: if (a && LOWORD(wp) != WA_INACTIVE) { a->diskRefresh.RequestSpace(); if (a->view == 7) SetTimer(h, 5, 60, nullptr); } break;
-    case WM_DISKREFRESH: if (a) a->OnDiskRefresh(); return 0;
+    case WM_TIMER: if (a) { if (wp == 8) { KillTimer(h, 8); a->DrivesLater(); } else if (wp == 9) { if (!a->pendingDeletes && a->deleteQueue.empty()) { KillTimer(h, 9); PostMessageW(h, WM_CLOSE, 0, 0); } else if (NowSec() - a->closeAt > 60 && !IsWindowVisible(h)) { a->status = T(L"Заканчиваю удаление, потом закроюсь", L"Finishing the delete, then closing"); ShowWindow(h, SW_SHOWNA); a->Invalidate(); } } else if (wp == 6) { if (!a->animating && !a->drag && (a->MakeFaces(0.004) || a->faceBad)) KillTimer(h, 6); } else if (wp == 2) a->Render(); else if (wp == 3) a->BackgroundTick(); else if (wp == 4) { a->BumpMap(true); a->Invalidate(); } else { if (wp == 5 || wp == 7) KillTimer(h, wp); a->Invalidate(); } } return 0;
+    case WM_ACTIVATE: if (a && LOWORD(wp) != WA_INACTIVE) { if (a->model) a->model->Warm(); a->diskRefresh.RequestSpace(); if (a->view == 7) SetTimer(h, 5, 60, nullptr); } break;
+    case WM_DISKREFRESH:
+        if (a) {
+            a->OnDiskRefresh();
+            if (a->diskRefresh.AnyDead() && NowSec() - a->watchTry > 10) { a->watchTry = NowSec(); a->RefreshDisks(); }  // an unplugged disk or a dropped share may be back
+        }
+        return 0;
     case WM_SCANDONE: if (a) a->OnScanDone(); return 0;
-    case WM_MODELREADY: if (a) a->OnModel((Model*)lp); return 0;
+    case WM_MODELREADY: if (a) { if (wp) a->status = T(L"Не хватило памяти для индекса", L"Not enough memory for the index"); a->OnModel((Model*)lp); } return 0;
     case WM_DELDONE: if (a) a->OnDeleteDone((DelResult*)lp); return 0;
     case WM_TYPENAME: if (a) a->Invalidate(); return 0;
     case WM_SEARCHDONE: if (a) a->OnSearchDone(); return 0;
-    case WM_UPDATEINFO: if (a) { auto* p = (std::pair<std::wstring, std::wstring>*)lp; a->updVersion = p->first; a->updUrl = p->second; delete p; a->Invalidate(); } return 0;
+    case WM_UPDATEINFO: if (a) { auto* p = (UpdateInfo*)lp; a->updVersion = p->version; a->updUrl = p->url; a->updSha = p->sha256; delete p; a->Invalidate(); } return 0;
     case WM_UPDATEREADY:
         if (a) {
             auto* p = (std::wstring*)lp;
             std::wstring setup = *p; delete p;
             a->updBusy = false;
+            if (wp && a->pendingDeletes) { a->status = T(L"Сначала закончится удаление, потом нажмите обновление ещё раз", L"The delete has to finish first, then click the update again"); a->Invalidate(); return 0; }
             if (wp) {
                 // run the installer silently; it relaunches WarpTree when it is done
                 SHELLEXECUTEINFOW se{sizeof(se)};
                 se.lpFile = setup.c_str(); se.lpParameters = L"/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /SP-"; se.nShow = SW_SHOWNORMAL;
-                if (ShellExecuteExW(&se)) { a->SaveSettings(); DestroyWindow(h); return 0; }
+                HANDLE held = OpenVerified(setup, a->updSha);
+                if (held == INVALID_HANDLE_VALUE) {
+                    DeleteFileW(setup.c_str());
+                    a->status = T(L"Обновление скачалось повреждённым и не установлено", L"The downloaded update is damaged and was not installed");
+                    a->Invalidate(); return 0;
+                }
+                const bool started = ShellExecuteExW(&se) != FALSE;
+                CloseHandle(held);
+                if (started) { PostMessageW(h, WM_CLOSE, 0, 0); return 0; }
             }
             a->status = T(L"Не удалось скачать обновление", L"Could not download the update");
             a->Invalidate();
         }
         return 0;
     case WM_FILESREADY: if (a) a->OnFilesReady((std::pair<uint64_t, std::vector<uint32_t>>*)lp); return 0;
-    case WM_GETMINMAXINFO: ((MINMAXINFO*)lp)->ptMinTrackSize = {800, 500}; return 0;
-    case WM_CLOSE: if (a) { a->diskRefresh.Stop(); a->CancelWork(); a->SaveSettings(); } DestroyWindow(h); return 0;
+    case WM_GETMINMAXINFO: ((MINMAXINFO*)lp)->ptMinTrackSize = {a && !a->demoMode ? (LONG)std::min((float)GetSystemMetrics(SM_CXSCREEN), a->minWide) : 800, 500}; return 0;
+    case WM_CLOSE:
+        if (a && (a->pendingDeletes || !a->deleteQueue.empty())) {  // what was confirmed is finished first, without the window
+            if (!a->closing) {
+                a->closing = true; a->closeAt = NowSec(); a->SaveSettings(); ShowWindow(h, SW_HIDE);
+                auto queue = std::move(a->deleteQueue);
+                a->CancelWork();  // a scan is of no use any more and must not hold the deletes up
+                a->deleteQueue = std::move(queue);
+                SetTimer(h, 9, 100, nullptr);
+                return 0;
+            }
+            if (!IsWindowVisible(h)) return 0;  // closed again after it came back: the user does not want to wait
+        }
+        if (a) { a->diskRefresh.Stop(); a->CancelWork(); a->SaveSettings(); } DestroyWindow(h); return 0;
+    case WM_ENDSESSION: if (a && wp) a->SaveSettings(); return 0;
     case WM_DESTROY: if (a && a->pathFont) { DeleteObject(a->pathFont); a->pathFont = nullptr; } PostQuitMessage(0); return 0;
     }
     return DefWindowProcW(h, msg, wp, lp);
+}
+
+// The program as it is used: the real messages, the wheel and the mouse at 60 a second, the disks changing behind it.
+// Reports what held the window up, per view.
+static void LiveRun(App& app, HWND h, int seconds) {
+    static const wchar_t* names[] = {L"classic", L"bubbles", L"tiles", L"sun", L"flame", L"city", L"ltree", L"galaxy", L"glass", L"graph", L"fractal"};
+    std::wstring out; wchar_t b[300]; MSG m; std::vector<std::array<double, 5>> slow;
+    auto pump = [&](double until, std::unordered_map<uint32_t, std::vector<double>>* took, auto&& tick) {
+        double next = NowSec();
+        while (NowSec() < until) {
+            if (NowSec() >= next) { tick(); next = std::max(next + 1 / 60.0, NowSec()); }
+            if (!PeekMessageW(&m, nullptr, 0, 0, PM_REMOVE)) { Sleep(1); continue; }
+            const uint32_t id = m.message == WM_TIMER ? 0x10000 + (uint32_t)m.wParam : m.message;
+            const double t0 = NowSec();
+            TranslateMessage(&m); DispatchMessageW(&m);
+            if (!took) continue;
+            const double ms = (NowSec() - t0) * 1000;
+            (*took)[id].push_back(ms);
+            if (id == 0x10002 || id == WM_PAINT) { slow.push_back({ms, app.segWalk, app.segUi, app.segPresent, NowSec()}); app.segWalk = app.segUi = app.segPresent = 0; }
+        }
+    };
+    while (!(app.model && app.jobs.empty() && !app.building && app.filesDone.load())) pump(NowSec() + 0.2, nullptr, [] {});
+    _snwprintf_s(b, _TRUNCATE, L"%llu items, window %u x %u\n", (unsigned long long)app.model->liveNodes, app.g.width, app.g.height); out += b;
+    for (int v = 0; v < 11; v++) {
+        app.view = v; app.model->Warm(); app.Layout(); app.Invalidate();
+        const double s0 = NowSec();
+        app.Render(); const double first = (NowSec() - s0) * 1000;
+        std::unordered_map<uint32_t, std::vector<double>> took; int tick = 0; size_t builds = 0; uint64_t gen = app.modelGen;
+        pump(NowSec() + seconds, &took, [&] {
+            const auto& r = app.rcMap; const float x = (r.left + r.right) / 2 + 200 * std::sin(tick * 0.05f), y = (r.top + r.bottom) / 2 + 150 * std::cos(tick * 0.037f);
+            app.OnMouseMove(x, y);
+            if (tick == 240 && (v == 1 || v == 8 || v == 9 || v == 10)) app.QueueRescan(L"C:\\");  // a whole drive read again behind the view
+            if (tick % 12 == 0) app.OnWheel(x, y, tick / 240 % 2 ? -120 : 120);
+            if (app.modelGen != gen) { gen = app.modelGen; builds++; }
+            tick++;
+        });
+        _snwprintf_s(b, _TRUNCATE, L"%-8s first %.0f ms, %d ticks of %d, new indexes %zu\n", names[v], first, tick, seconds * 60, builds); out += b;
+        const double born = slow.empty() ? 0 : slow[0][4];
+        std::sort(slow.begin(), slow.end(), [](auto& a, auto& b) { return a[0] > b[0]; });
+        for (size_t i = 0; i < std::min<size_t>(4, slow.size()); i++) { _snwprintf_s(b, _TRUNCATE, L"    slowest %6.1f ms at %4.1f s: walk %.1f, interface %.1f, card %.1f\n", slow[i][0], slow[i][4] - born, slow[i][1], slow[i][2], slow[i][3]); out += b; }
+        double w = 0, ui = 0, card = 0; for (auto& q : slow) { w += q[1]; ui += q[2]; card += q[3]; }
+        _snwprintf_s(b, _TRUNCATE, L"    on average: walk %.2f, interface %.2f, card %.2f\n", w / slow.size(), ui / slow.size(), card / slow.size()); out += b; slow.clear();
+        for (auto& [id, t] : took) {
+            std::sort(t.begin(), t.end()); double sum = 0; for (double q : t) sum += q;
+            if (sum < 20 && t.back() < 10) continue;
+            const wchar_t* what = id == WM_PAINT ? L"frame" : id == WM_DISKREFRESH ? L"disk changes" : id == WM_MODELREADY ? L"new index" : id == WM_SCANDONE ? L"scan done" : id >= 0x10000 ? L"timer" : L"message";
+            _snwprintf_s(b, _TRUNCATE, L"    %-13s %5u  x%-5zu total %6.0f ms  p50 %6.2f  p95 %6.2f  max %7.2f\n", what, id >= 0x10000 ? id - 0x10000 : id, t.size(), sum, t[t.size() / 2], t[t.size() * 95 / 100], t.back()); out += b;
+        }
+    }
+    wchar_t exe[MAX_PATH]; GetModuleFileNameW(nullptr, exe, MAX_PATH);
+    std::wstring path = exe; path = path.substr(0, path.find_last_of(L'\\') + 1) + L"live.txt";
+    FILE* f = nullptr; _wfopen_s(&f, path.c_str(), L"w, ccs=UTF-8"); if (f) { fputws(out.c_str(), f); fclose(f); }
+    (void)h;
 }
 
 int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int show) {
@@ -4028,18 +4702,20 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int show) {
     wchar_t** argv = CommandLineToArgvW(GetCommandLineW(), &argc);
     for (int i = 1; i < argc; i++) if (wcscmp(argv[i], L"--bench") == 0) return RunBench(argc, argv);
     for (int i = 1; i < argc; i++) if (wcscmp(argv[i], L"--check-update") == 0) {
-        std::wstring v, u; bool newer = CheckForUpdate(v, u);
+        UpdateInfo u; bool newer = CheckForUpdate(u);
         wchar_t exe[MAX_PATH]; GetModuleFileNameW(nullptr, exe, MAX_PATH);
         std::wstring p = exe; p = p.substr(0, p.find_last_of(L'\\') + 1) + L"updcheck.txt";
         FILE* f = nullptr; _wfopen_s(&f, p.c_str(), L"w, ccs=UTF-8");
-        if (f) { fwprintf(f, L"current %s newer %d version %s url %s\n", WT_VERSION_W, (int)newer, v.c_str(), u.c_str()); fclose(f); }
+        if (f) { fwprintf(f, L"current %s newer %d version %s url %s sha256 %s\n", WT_VERSION_W, (int)newer, u.version.c_str(), u.url.c_str(), u.sha256.c_str()); fclose(f); }
         if (newer && i + 1 < argc && wcscmp(argv[i + 1], L"--download") == 0) {
             wchar_t tmp[MAX_PATH]; GetTempPathW(MAX_PATH, tmp);
             std::wstring d = std::wstring(tmp) + L"WarpTree-update-test.exe";
-            bool ok = DownloadFile(u, d);
+            bool ok = DownloadFile(u.url, d);
+            HANDLE good = OpenVerified(d, u.sha256);
+            if (good != INVALID_HANDLE_VALUE) CloseHandle(good);
             WIN32_FILE_ATTRIBUTE_DATA fa{}; GetFileAttributesExW(d.c_str(), GetFileExInfoStandard, &fa);
             _wfopen_s(&f, p.c_str(), L"a, ccs=UTF-8");
-            if (f) { fwprintf(f, L"download %d bytes %lu\n", (int)ok, fa.nFileSizeLow); fclose(f); }
+            if (f) { fwprintf(f, L"download %d bytes %lu hash %d\n", (int)ok, fa.nFileSizeLow, (int)(good != INVALID_HANDLE_VALUE)); fclose(f); }
             DeleteFileW(d.c_str());
         }
         return 0;
@@ -4075,7 +4751,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int show) {
     app.LoadSettings();
     std::vector<std::wstring> targets;
     int W = 1600, H = 1000;
-    bool hidden = false;
+    bool hidden = false; int liveSec = 0;
     for (int i = 1; i < argc; i++) {
         std::wstring s = argv[i];
         if (s == L"--scan") {
@@ -4086,8 +4762,10 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int show) {
                 if (!t.empty()) targets.push_back(t);
             }
         }
-        else if (s == L"--view" && i + 1 < argc) { std::wstring v = argv[++i]; app.view = v == L"bubbles" ? 1 : v == L"tiles" ? 2 : v == L"sun" ? 3 : v == L"flame" ? 4 : v == L"city" ? 5 : v == L"ltree" ? 6 : v == L"galaxy" ? 7 : v == L"glass" ? 8 : v == L"graph" ? 9 : v == L"emoji" ? 9 : 0; if (v == L"emoji") app.graph.SetFun(true); }
+        else if (s == L"--view" && i + 1 < argc) { std::wstring v = argv[++i]; app.view = v == L"bubbles" ? 1 : v == L"tiles" ? 2 : v == L"sun" ? 3 : v == L"flame" ? 4 : v == L"city" ? 5 : v == L"ltree" ? 6 : v == L"galaxy" ? 7 : v == L"glass" ? 8 : v == L"graph" ? 9 : v == L"emoji" ? 9 : v == L"fractal" ? 10 : 0; if (v == L"emoji") app.graph.SetFun(true); }
         else if (s == L"--mouse" && i + 1 < argc) { swscanf_s(argv[++i], L"%f,%f", &app.shotMx, &app.shotMy); }  // 0..1 of the map
+        else if (s == L"--shape" && i + 1 < argc) app.fr.shape = std::clamp(_wtoi(argv[++i]), 0, 2);
+        else if (s == L"--zoom" && i + 1 < argc) app.shotZoom = (float)_wtof(argv[++i]);
         else if (s == L"--shot" && i + 1 < argc) { app.shotPath = argv[++i]; hidden = true; }
         else if (s == L"--size" && i + 1 < argc) { swscanf_s(argv[++i], L"%dx%d", &W, &H); }
         else if (s == L"--files" ) app.leftTab = 1;
@@ -4096,6 +4774,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int show) {
         else if (s == L"--demo") app.demoMode = true;
         else if (s == L"--promo" && i + 1 < argc) { app.promoPath = argv[++i]; app.demoMode = true; hidden = true; }
         else if (s == L"--lang" && i + 1 < argc) { g_en = std::wstring(argv[++i]) == L"en"; g_pcName = T(L"Этот компьютер", L"This PC"); }
+        else if (s == L"--live" && i + 1 < argc) { liveSec = _wtoi(argv[++i]); app.liveRun = app.perfMode = app.testRun = hidden = true; }  // how smooth every view is while the disks change
         else if (s == L"--perf") { app.perfMode = true; hidden = true; }
         else if (s == L"--deltest" && i + 1 < argc) { app.delTestRoot = argv[++i]; app.testRun = true; hidden = true; targets.push_back(app.delTestRoot); }
         else if (s == L"--uitest") { app.uiTest = true; app.testRun = true; hidden = true; }
@@ -4155,6 +4834,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int show) {
     if (!hidden) { ShowWindow(h, show); UpdateWindow(h); app.StartUpdateCheck(); }
     else SetTimer(h, 2, 15, nullptr);
     MSG m;
+    if (liveSec > 0) { LiveRun(app, h, liveSec); ExitProcess(0); }
     while (GetMessageW(&m, nullptr, 0, 0)) { TranslateMessage(&m); DispatchMessageW(&m); }
     {
         std::lock_guard<std::mutex> lk(app.typeMu);
@@ -4162,7 +4842,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int show) {
     }
     app.typeCv.notify_all();
     app.typeThread.join();
-    if (app.filesThread.joinable()) app.filesThread.join();
+    if (app.filesThread.joinable()) app.filesThread.detach();  // a long sort must not hold the closed program
     app.StopSearch();
     for (auto& j : app.jobs) if (j->th.joinable()) j->th.detach();
     g_app = nullptr;

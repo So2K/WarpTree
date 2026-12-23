@@ -35,6 +35,7 @@ public:
     bool Start(HWND notify, UINT message, const std::vector<std::wstring>& watchRoots,
                const std::vector<std::wstring>& spaceRoots);
     void RequestSpace();
+    bool AnyDead() const;  // a watch ended by itself; Start tries it again
     void Touch(const std::wstring& path, bool withContents);  // look at this path as if the disk had reported it
     DiskRefreshBatch Take();
     void Stop();

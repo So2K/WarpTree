@@ -50,6 +50,7 @@ void Treemap::Leaf(const Model& m, uint32_t node, uint32_t colorNode, double x0,
 }
 
 void Treemap::Lay(const Model& m, uint32_t i, double x0, double y0, double x1, double y1, const double sIn[4], double h) {
+    if (quit && *quit) return;
     size_t idx = rects.size();
     rects.push_back({(float)x0, (float)y0, (float)x1, (float)y1, i, 0, (uint32_t)depth});
     double w = x1 - x0, hh = y1 - y0;
@@ -61,11 +62,13 @@ void Treemap::Lay(const Model& m, uint32_t i, double x0, double y0, double x1, d
     if (!leaf) {
         auto& kids = scratch[depth];
         kids.clear();
-        uint64_t total = 0;
+        const uint64_t total = m.Room(i);
+        const double dust = 0.75 * (double)total / (w * hh);
+        bool more = false;  // biggest first: from the first one below a pixel on, the others need not even be read
         const uint32_t* k = m.Kids(i);
-        for (uint32_t c = 0; c < n.count; c++) {
+        for (uint32_t c = 0; c < n.count && !more; c++) {
             uint32_t ch = k[c];
-            if (m.Live(ch) && m.n[ch].alloc > 0) { kids.push_back(ch); total += m.n[ch].alloc; }
+            if (const uint64_t s2 = m.Live(ch) ? m.Share(ch) : 0) { kids.push_back(ch); more = (double)s2 < dust; }
         }
         if (kids.empty() || total == 0) leaf = true;
         else {
@@ -77,8 +80,8 @@ void Treemap::Lay(const Model& m, uint32_t i, double x0, double y0, double x1, d
                 double rw = rx1 - rx0, rh = ry1 - ry0;
                 if (rw <= 0.01 || rh <= 0.01) break;
                 double scale = rw * rh / remaining;
-                const Node& na = m.n[kids[a]];
-                if (na.alloc * scale < 0.75) {  // everything left is sub-pixel: one tile for the rest
+                const double first = (double)m.Share(kids[a]);
+                if (first * scale < 0.75) {  // everything left is sub-pixel: one tile for the rest
                     double sl[4] = {s[0], s[1], s[2], s[3]};
                     AddRidge(sl, rx0, ry0, rx1, ry1, 0.2);
                     Leaf(m, i, kids[a], rx0, ry0, rx1, ry1, sl);
@@ -87,21 +90,22 @@ void Treemap::Lay(const Model& m, uint32_t i, double x0, double y0, double x1, d
                 bool vertical = rw >= rh;  // lay a column on the left
                 double side = vertical ? rh : rw;
                 double side2 = side * side;
-                double rmax = na.alloc * scale;
+                double rmax = first * scale;
                 size_t b = a; double sum = 0, worst = 1e300; uint64_t sumBytes = 0;
                 while (b < cnt) {
-                    double ar = m.n[kids[b]].alloc * scale;
+                    if (more && b > a && b + 1 == cnt) break;  // it stands for all the rest
+                    double ar = m.Share(kids[b]) * scale;
                     double ns = sum + ar;
                     double wst = std::max(side2 * rmax / (ns * ns), (ns * ns) / (side2 * ar));
                     if (b > a && wst > worst) break;
-                    worst = wst; sum = ns; sumBytes += m.n[kids[b]].alloc; b++;
+                    worst = wst; sum = ns; sumBytes += m.Share(kids[b]); b++;
                 }
                 if (b == cnt) sum = rw * rh;  // last row fills the rest exactly
                 double thick = sum / side;
                 double pos = vertical ? ry0 : rx0;
                 double endPos = vertical ? ry1 : rx1;
                 for (size_t q = a; q < b; q++) {
-                    double ar = (q + 1 == b) ? 0 : m.n[kids[q]].alloc * scale;
+                    double ar = (q + 1 == b) ? 0 : m.Share(kids[q]) * scale;
                     double len = (q + 1 == b) ? endPos - pos : ar / thick;
                     if (vertical) Lay(m, kids[q], rx0, pos, std::min(rx1, rx0 + thick), pos + len, s, h * 0.75);
                     else Lay(m, kids[q], pos, ry0, pos + len, std::min(ry1, ry0 + thick), s, h * 0.75);
@@ -261,13 +265,13 @@ const std::vector<PackItem>& Bubbles::Pack(const Model& m, uint32_t node) {
     const size_t LIMIT = 1200;
     for (uint32_t c = 0; c < n.count; c++) {
         uint32_t ch = k[c];
-        if (!m.Live(ch) || m.n[ch].alloc == 0) continue;
-        if (ids.size() < LIMIT && (ids.empty() || m.n[ch].alloc * 4000.0 >= (double)n.alloc)) ids.push_back(ch);
+        if (!m.Live(ch) || m.Share(ch) == 0) continue;
+        if (ids.size() < LIMIT && (ids.empty() || m.Share(ch) * 4000.0 >= (double)n.alloc)) ids.push_back(ch);
         else { rest += m.n[ch].alloc; restCount++; }
     }
     std::vector<C> cs;
     cs.reserve(ids.size() + 1);
-    for (uint32_t id : ids) cs.push_back({0, 0, std::sqrt((double)m.n[id].alloc)});
+    for (uint32_t id : ids) cs.push_back({0, 0, std::sqrt((double)m.Share(id))});
     if (rest) cs.push_back({0, 0, std::sqrt((double)rest)});
     if (!cs.empty()) {
         // put the rest-cluster in size order so packing stays tight
@@ -292,10 +296,10 @@ const std::vector<PackItem>& Bubbles::Pack(const Model& m, uint32_t node) {
 }
 
 void Bubbles::FitAll(D2D1_RECT_F vp, bool instant) {
-    double s = 0.47 * std::min(vp.right - vp.left, vp.bottom - vp.top);
+    double s = std::min(0.47 * (vp.right - vp.left), 0.5 * (vp.bottom - vp.top) - std::max(bar, 0.03f * (vp.bottom - vp.top)));
     tX = 0; tY = 0; tS = std::max(1.0, s);
     if (instant) { camX = tX; camY = tY; camS = tS; }
-    fitted = true;
+    fitted = whole = true; fitVp = vp;
     focus = root;
 }
 
@@ -318,7 +322,7 @@ void Bubbles::FlyTo(const Model& m, uint32_t node, D2D1_RECT_F vp) {
     double x, y, r;
     if (!WorldOf(m, node, x, y, r)) return;
     double s = 0.47 * std::min(vp.right - vp.left, vp.bottom - vp.top) / r;
-    tX = x; tY = y; tS = s;
+    tX = x; tY = y; tS = s; whole = false;
     focus = node;
 }
 
@@ -327,15 +331,17 @@ void Bubbles::ZoomAt(double f, float px, float py, D2D1_RECT_F vp) {
     // zoom relative to the target camera so repeated wheel ticks accumulate
     double wx = (px - cx) / tS + tX, wy = (py - cy) / tS + tY;
     double ns = std::clamp(tS * f, 20.0, 1e13);
-    tX = wx - (px - cx) / ns; tY = wy - (py - cy) / ns; tS = ns;
+    tX = wx - (px - cx) / ns; tY = wy - (py - cy) / ns; tS = ns; whole = false;
 }
 
 bool Bubbles::Animate(double dt) {
     double k = 1 - std::exp(-dt * 11.0);
     double ls = std::log(camS), lt = std::log(tS);
-    // move in screen-relative space so zooming and panning stay in step
-    camS = std::exp(ls + (lt - ls) * k);
-    camX += (tX - camX) * k; camY += (tY - camY) * k;
+    // keep the point under the cursor fixed: position follows the change of scale, not of time
+    const double ns = std::exp(ls + (lt - ls) * k);
+    const double kp = std::fabs(lt - ls) > 1e-6 ? std::clamp((1 / camS - 1 / ns) / (1 / camS - 1 / tS), 0.0, 1.0) : k;
+    camS = ns;
+    camX += (tX - camX) * kp; camY += (tY - camY) * kp;
     bool moving = std::fabs(lt - std::log(camS)) > 1e-3 || std::fabs(tX - camX) * camS > 0.3 || std::fabs(tY - camY) * camS > 0.3;
     if (!moving) { camS = tS; camX = tX; camY = tY; }
     return moving;
@@ -344,7 +350,7 @@ bool Bubbles::Animate(double dt) {
 void Bubbles::Frame(const Model& m, D2D1_RECT_F vp, uint32_t hover, uint32_t sel, uint32_t) {
     inst.clear(); drawn.clear(); labels.clear();
     needMore = false;
-    budget = 400;
+    budget = 400; until = NowSec() + .012;
     if (root == NONE) return;
     Walk(m, root, 0, 0, 1, 0, vp, hover, sel);
     std::sort(labels.begin(), labels.end(), [](const Label& a, const Label& b) { return a.r > b.r; });
@@ -360,7 +366,13 @@ void Bubbles::Walk(const Model& m, uint32_t node, double wx, double wy, double w
     const Node& n = m.n[node];
     bool dir = (n.flags & NF_DIR) != 0;
     CircleInst ci{};
-    ci.cx = (float)sx; ci.cy = (float)sy; ci.r = (float)std::min(sr, 1e7);
+    ci.cx = (float)sx; ci.cy = (float)sy; ci.r = (float)sr;
+    // too big for the precision of the GPU: a smaller circle whose edge passes the view in the same place
+    constexpr double Most = 1 << 18;
+    if (sr > Most) {
+        const double d = std::hypot(sx - cx, sy - cy), at = std::max(0.0, Most - (sr - d)), f = d > 0 ? at / d : 0;
+        ci.cx = (float)(cx + (sx - cx) * f); ci.cy = (float)(cy + (sy - cy) * f); ci.r = (float)Most;
+    }
     ci.rim = (float)std::clamp(sr / 120.0, 1.0, 3.0);
     ci.kind = dir ? 0 : 1;
     if (dir) { ci.color = DepthColor(depth); ci.ext = NONE; }
@@ -368,16 +380,16 @@ void Bubbles::Walk(const Model& m, uint32_t node, double wx, double wy, double w
     if (n.flags & NF_PENDING) ci.color = 0x404040;
     ci.depthFade = (float)std::min(1.0, depth * 0.12);
     if (node == sel) ci.kind |= 16; else if (node == hover) ci.kind |= 32;
-    // a huge bubble whose centre is far off-screen: keep the edge only if it crosses the view
+    // its edge is out of sight all around. It is drawn all the same: its tint lies under everything inside it
     bool covers = sx - sr < vp.left && sx + sr > vp.right && sy - sr < vp.top && sy + sr > vp.bottom &&
                   std::hypot(std::max(std::fabs(vp.left - sx), std::fabs(vp.right - sx)), std::max(std::fabs(vp.top - sy), std::fabs(vp.bottom - sy))) < sr;
-    if (!covers) inst.push_back(ci);
+    inst.push_back(ci);
     drawn.push_back({node, (float)sx, (float)sy, (float)sr, (uint16_t)ci.kind, (uint16_t)depth});
     if (sr >= 20 && !covers) labels.push_back({node, (float)sx, (float)sy, (float)sr, dir});
     if (!dir || sr < 5 || n.count == 0) return;
     if (packs.find(node) == packs.end()) {
         if (budget <= 0) { needMore = true; return; }
-        budget--;
+        if (--budget < 392 && NowSec() > until) budget = 0;  // some in every frame, however slow the PC
     }
     const auto& p = Pack(m, node);
     for (const auto& it : p) {

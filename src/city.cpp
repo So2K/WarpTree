@@ -3,12 +3,20 @@
 #include <cmath>
 using namespace DirectX;
 
-void City::Build(const Model& m, uint32_t r) {
+void City::Take(City& o) {
+    root = o.root; buildMs = o.buildMs;
+    boxes.swap(o.boxes); nodeIndex.swap(o.nodeIndex); statics.swap(o.statics);
+    bombs.clear(); debris.clear(); sinking.clear(); updates.clear();
+    staticDirty = true;
+}
+
+void City::Build(const Model& m, uint32_t r, const std::atomic<bool>* quit) {
     double t0 = NowSec();
     root = r;
     boxes.clear();
-    Treemap tm;
+    Treemap tm; tm.quit = quit;
     tm.Build(m, r, 0, 0, (float)WORLD, (float)WORLD);
+    if (quit && *quit) return;
     // folders that were subdivided become terraces
     for (size_t i = 0; i < tm.rects.size(); i++) {
         const TmRect& rc = tm.rects[i];

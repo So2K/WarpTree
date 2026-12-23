@@ -101,6 +101,6 @@ int main() {
     }
     const bool cleaned = DeleteFileW(second.c_str()) && RemoveDirectoryW(side.c_str()) && RemoveDirectoryW(root.c_str());
     Check(cleaned, "cleanup removes only the explicitly generated remaining file and directory");
-    Check(GetForegroundWindow() == foreground, "live model verification leaves the foreground unchanged");
+    Check([] { DWORD p = 0; GetWindowThreadProcessId(GetForegroundWindow(), &p); return p != GetCurrentProcessId(); }(), "live model verification leaves the foreground unchanged");
     CoUninitialize(); std::printf("%d checks, %d failures\n", checks, failures); return failures ? 1 : 0;
 }

@@ -41,12 +41,14 @@ bool DecodeRuns(const uint8_t* p, const uint8_t* end, std::vector<Extent>& out, 
         uint64_t len = 0;
         for (int i = 0; i < lenB; i++) len |= (uint64_t)p[i] << (8 * i);
         p += lenB;
+        if (len == 0 || len > (1ull << 40) || vcn > (1ull << 40)) return false;  // no such volume: a damaged record
         if (offB == 0) { vcn += len; continue; }  // sparse run
         uint64_t uoff = 0;
         for (int i = 0; i < offB; i++) uoff |= (uint64_t)p[i] << (8 * i);
         if (offB < 8 && (p[offB - 1] & 0x80)) uoff |= ~0ull << (8 * offB);
         p += offB;
-        lcn += (int64_t)uoff;
+        lcn = (int64_t)((uint64_t)lcn + uoff);
+        if (lcn < 0 || lcn > (1ll << 44)) return false;
         out.push_back({vcn, (uint64_t)lcn, len});
         vcn += len;
     }
@@ -107,7 +109,7 @@ bool ScanVolumeMft(wchar_t letter, VolScan& out, std::atomic<uint64_t>* progress
     const uint32_t clus = vd.BytesPerCluster;
     const uint32_t sector = vd.BytesPerSector;
     const uint64_t nRec = (uint64_t)vd.MftValidDataLength.QuadPart / recSize;
-    if (recSize < 256 || recSize > 65536 || nRec < 16 || nRec > 0xFFFFFFF0ull) { err = L"bad mft geometry"; CloseHandle(h); return false; }
+    if (recSize < 256 || recSize > 65536 || clus < 512 || clus > (2u << 20) || sector < 512 || sector > 65536 || nRec < 16 || nRec > 0xFFFFFFF0ull) { err = L"bad mft geometry"; CloseHandle(h); return false; }
 
     HANDLE ev0 = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     uint32_t rd0 = std::max(recSize, sector);
@@ -155,7 +157,7 @@ bool ScanVolumeMft(wchar_t letter, VolScan& out, std::atomic<uint64_t>* progress
     std::vector<uint8_t> bitmap;
     auto readNonres = [&](const std::vector<Extent>& rl, uint64_t dsize, std::vector<uint8_t>& out) {
         uint64_t maxB = 0; for (auto& e : rl) maxB = std::max(maxB, (e.vcn + e.len) * clus);
-        if (maxB == 0 || maxB > (1ull << 31)) return false;
+        if (maxB == 0 || maxB > (1ull << 30)) return false;
         uint8_t* bb = (uint8_t*)VirtualAlloc(nullptr, (SIZE_T)maxB, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
         if (!bb) return false;
         bool ok = true;
@@ -165,31 +167,32 @@ bool ScanVolumeMft(wchar_t letter, VolScan& out, std::atomic<uint64_t>* progress
         return ok;
     };
     std::vector<uint8_t> attrList;
-    std::vector<Extent> bitmapRuns; uint64_t bitmapSize = 0;
+    std::vector<Extent> bitmapRuns; uint64_t bitmapSize = 0; bool bad = false;
     auto scanAttrs = [&](const uint8_t* rec, bool allowList) {
         uint32_t a = rd<uint16_t>(rec + 0x14);
         uint32_t used = std::min(rd<uint32_t>(rec + 0x18), recSize);
         while (a + 16 <= used) {
             uint32_t type = rd<uint32_t>(rec + a), len = rd<uint32_t>(rec + a + 4);
-            if (type == 0xFFFFFFFF || len < 16 || a + len > used) break;
+            if (type == 0xFFFFFFFF || len < 16 || len > used - a) break;
             uint8_t nonres = rec[a + 8], nameLen = rec[a + 9];
+            if (len < (nonres ? 0x40u : 0x18u)) { a += len; continue; }
             if (type == 0x20 && allowList) {
                 if (!nonres) {
                     uint32_t vl = rd<uint32_t>(rec + a + 16); uint16_t vo = rd<uint16_t>(rec + a + 20);
-                    if (a + vo + vl <= used) attrList.assign(rec + a + vo, rec + a + vo + vl);
+                    if ((uint64_t)vo + vl <= len) attrList.assign(rec + a + vo, rec + a + vo + vl);
                 } else {
                     std::vector<Extent> lr;
                     if (DecodeRuns(rec + a + rd<uint16_t>(rec + a + 32), rec + a + len, lr)) readNonres(lr, rd<uint64_t>(rec + a + 48), attrList);
                 }
             } else if (type == 0x80 && nameLen == 0 && nonres) {
-                DecodeRuns(rec + a + rd<uint16_t>(rec + a + 32), rec + a + len, runs, rd<uint64_t>(rec + a + 16));
+                if (!DecodeRuns(rec + a + rd<uint16_t>(rec + a + 32), rec + a + len, runs, rd<uint64_t>(rec + a + 16))) bad = true;
             } else if (type == 0xB0 && nameLen == 0) {
                 if (!nonres) {
                     uint32_t vl = rd<uint32_t>(rec + a + 16); uint16_t vo = rd<uint16_t>(rec + a + 20);
-                    if (a + vo + vl <= used) bitmap.assign(rec + a + vo, rec + a + vo + vl);
+                    if ((uint64_t)vo + vl <= len) bitmap.assign(rec + a + vo, rec + a + vo + vl);
                 } else {
                     if (rd<uint64_t>(rec + a + 16) == 0) bitmapSize = rd<uint64_t>(rec + a + 48);
-                    DecodeRuns(rec + a + rd<uint16_t>(rec + a + 32), rec + a + len, bitmapRuns, rd<uint64_t>(rec + a + 16));
+                    if (!DecodeRuns(rec + a + rd<uint16_t>(rec + a + 32), rec + a + len, bitmapRuns, rd<uint64_t>(rec + a + 16))) bitmapSize = 0;
                 }
             }
             a += len;
@@ -215,6 +218,7 @@ bool ScanVolumeMft(wchar_t letter, VolScan& out, std::atomic<uint64_t>* progress
         for (auto& [vcn0, rec] : refs) {
             if (std::find(done.begin(), done.end(), rec) != done.end()) continue;
             done.push_back(rec);
+            if (rec >= nRec) continue;
             uint64_t byte = rec * recSize, vcn = byte / clus;
             const Extent* ex = nullptr;
             for (auto& e : runs) if (vcn >= e.vcn && vcn < e.vcn + e.len) { ex = &e; break; }
@@ -234,7 +238,15 @@ bool ScanVolumeMft(wchar_t letter, VolScan& out, std::atomic<uint64_t>* progress
     if (bitmap.empty() && !bitmapRuns.empty()) readNonres(bitmapRuns, bitmapSize, bitmap);
     VirtualFree(r0, 0, MEM_RELEASE);
     CloseHandle(ev0);
-    if (runs.empty()) { err = L"$MFT has no runs (attribute list?)"; CloseHandle(h); if (phys != INVALID_HANDLE_VALUE) CloseHandle(phys); return false; }
+    if (bitmap.size() < (nRec + 7) / 8) bitmap.clear();  // incomplete: every record is read instead of trusting it
+    // A table known only in part must not pass for the whole drive: the caller reads the folders instead.
+    std::vector<Extent> known = runs;
+    std::sort(known.begin(), known.end(), [](const Extent& x, const Extent& y) { return x.vcn < y.vcn; });
+    uint64_t upTo = 0;
+    for (auto& e : known) { if (e.vcn != upTo) break; upTo += e.len; }  // no gaps, and no piece twice: two threads would fill the same items
+    if (!known.empty() && upTo != known.back().vcn + known.back().len) bad = true;
+    if (bad || upTo * clus < nRec * recSize) runs.clear();
+    if (runs.empty()) { err = L"$MFT is not known completely"; CloseHandle(h); if (phys != INVALID_HANDLE_VALUE) CloseHandle(phys); return false; }
 
     // Build read chunks along the MFT extents, skipping chunks with no records in use.
     const uint32_t CH = 4u << 20;  // 4 MB per request
@@ -290,8 +302,9 @@ bool ScanVolumeMft(wchar_t letter, VolScan& out, std::atomic<uint64_t>* progress
     }
     out.skippedBytes = skipped;
 
-    out.nodes.assign((size_t)nRec, Node{});
-    std::vector<std::vector<wchar_t>> chunkNames(chunks.size());
+    std::vector<std::vector<wchar_t>> chunkNames;
+    try { out.nodes.assign((size_t)nRec, Node{}); chunkNames.resize(chunks.size()); }
+    catch (...) { err = L"not enough memory"; CloseHandle(h); if (phys != INVALID_HANDLE_VALUE) CloseHandle(phys); return false; }
     unsigned T = std::min(16u, std::max(2u, std::thread::hardware_concurrency()));
     if (const char* e = getenv("WT_MFT_THREADS")) T = std::clamp(atoi(e), 1, 64);
     std::vector<std::vector<ExtContribution>> extC(T);
@@ -304,7 +317,9 @@ bool ScanVolumeMft(wchar_t letter, VolScan& out, std::atomic<uint64_t>* progress
     auto worker = [&](unsigned tid) {
         uint8_t* buf = (uint8_t*)VirtualAlloc(nullptr, CH, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
         HANDLE ev = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        if (!buf || !ev) fail = true;
         size_t ci;
+        try {
         while (!fail && !cancelled() && (ci = nextChunk.fetch_add(1)) < chunks.size()) {
             const Chunk& c = chunks[ci];
             double r0 = NowSec();
@@ -330,10 +345,10 @@ bool ScanVolumeMft(wchar_t letter, VolScan& out, std::atomic<uint64_t>* progress
                 uint32_t used = std::min(rd<uint32_t>(r + 0x18), recSize);
                 uint64_t size = 0, alloc = 0, mt = 0; uint32_t fattr = 0;
                 int bestPrio = 0; uint32_t bestParent = NONE; const uint8_t* bestName = nullptr; uint32_t bestLen = 0;
-                struct Lk { uint32_t parent; const uint8_t* name; uint32_t len; } links[16]; int nLinks = 0;
+                struct Lk { uint32_t parent; const uint8_t* name; uint32_t len; } links[64]; int nLinks = 0;
                 while (a + 16 <= used) {
                     uint32_t type = rd<uint32_t>(r + a), len = rd<uint32_t>(r + a + 4);
-                    if (type == 0xFFFFFFFF || len < 16 || a + len > used) break;
+                    if (type == 0xFFFFFFFF || len < 16 || len > used - a) break;
                     uint8_t nonres = r[a + 8], nameLen = r[a + 9];
                     if (nonres ? len < 0x40 : len < 0x18) { a += len; continue; }  // malformed header
                     if (!nonres && rd<uint16_t>(r + a + 20) + (uint64_t)rd<uint32_t>(r + a + 16) > len) { a += len; continue; }
@@ -343,11 +358,11 @@ bool ScanVolumeMft(wchar_t letter, VolScan& out, std::atomic<uint64_t>* progress
                     } else if (type == 0x30 && !nonres) {
                         uint16_t vo = rd<uint16_t>(r + a + 20);
                         const uint8_t* v = r + a + vo;
-                        if (a + vo + 66 <= used) {
+                        if (!((a + vo) & 1) && a + vo + 66 <= used) {  // text at an odd place is damage, not a name
                             uint32_t nl = v[64]; uint8_t ns = v[65];
                             if (a + vo + 66 + nl * 2 <= used) {
                                 int prio = (ns == 1 || ns == 3) ? 3 : (ns == 0 ? 2 : 1);
-                                if (ns != 2 && nLinks < 16) links[nLinks++] = {(uint32_t)(rd<uint64_t>(v) & 0xFFFFFFFFFFFFull), v + 66, nl};
+                                if (ns != 2 && nLinks < 64) links[nLinks++] = {(uint32_t)(rd<uint64_t>(v) & 0xFFFFFFFFFFFFull), v + 66, nl};
                                 if (prio > bestPrio) {
                                     bestPrio = prio;
                                     bestParent = (uint32_t)(rd<uint64_t>(v) & 0xFFFFFFFFFFFFull);
@@ -411,16 +426,17 @@ bool ScanVolumeMft(wchar_t letter, VolScan& out, std::atomic<uint64_t>* progress
             parseNs += (uint64_t)((NowSec() - r1) * 1e9);
             if (progress) progress->fetch_add(cnt);
         }
-        CloseHandle(ev);
-        VirtualFree(buf, 0, MEM_RELEASE);
+        } catch (...) { fail = true; }  // out of memory
+        if (ev) CloseHandle(ev);
+        if (buf) VirtualFree(buf, 0, MEM_RELEASE);
     };
     std::vector<std::thread> ws;
-    for (unsigned t = 0; t < T; t++) ws.emplace_back(worker, t);
+    try { for (unsigned t = 0; t < T; t++) ws.emplace_back(worker, t); } catch (...) { if (ws.empty()) fail = true; }  // fewer threads are fine too
     for (auto& w : ws) w.join();
     double tRead = NowSec() - t0;
     CloseHandle(h);
     if (phys != INVALID_HANDLE_VALUE) CloseHandle(phys);
-    if (fail || cancelled()) { err = cancelled() ? L"cancelled" : L"read error on volume"; out.nodes.clear(); return false; }
+    if (fail || cancelled()) { err = cancelled() ? L"cancelled" : L"read error or not enough memory"; out.nodes.clear(); return false; }
 
     // Concatenate names: rebase chunk-local offsets.
     std::vector<uint64_t> base(chunks.size() + 1, 0);

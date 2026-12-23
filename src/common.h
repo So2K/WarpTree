@@ -13,6 +13,7 @@
 #include <mutex>
 #include <functional>
 #include <algorithm>
+#include <exception>
 
 // Node flags
 enum : uint16_t {
@@ -32,10 +33,11 @@ enum : uint16_t {
 
 static const uint32_t NONE = 0xFFFFFFFFu;
 
-#define WT_VERSION "0.5.0"
-#define WT_VERSION_W L"0.5.0"
-#define WT_VERSION_RC 0,5,0,0
+#define WT_VERSION "1.0.0"
+#define WT_VERSION_W L"1.0.0"
+#define WT_VERSION_RC 1,0,0,0
 
+// 64-bit fields sit on 4-byte boundaries: copy them (+x.size) where a function would take a reference.
 #pragma pack(push, 4)
 struct Node {
     uint32_t parent;
@@ -84,19 +86,35 @@ inline double NowSec() {
 // Run fn(i) for i in [0,n) across worker threads.
 inline void ParallelFor(size_t n, const std::function<void(size_t)>& fn, unsigned threads = 0) {
     if (threads == 0) threads = std::max(1u, std::thread::hardware_concurrency());
+#ifdef WT_ONE_THREAD  // fuzzing: thousands of runs a second, each the same every time
+    threads = 1;
+#endif
     if (n == 0) return;
     if (n == 1 || threads == 1) { for (size_t i = 0; i < n; i++) fn(i); return; }
     std::atomic<size_t> next{0};
     unsigned t = (unsigned)std::min<size_t>(threads, n);
+    std::exception_ptr error;  // out of memory in a worker reaches the caller instead of ending the program
+    std::mutex errorMu;
+    auto work = [&] {
+        try { size_t i; while ((i = next.fetch_add(1)) < n) fn(i); }
+        catch (...) { next = n; std::lock_guard<std::mutex> lk(errorMu); if (!error) error = std::current_exception(); }
+    };
     std::vector<std::thread> ws;
     ws.reserve(t);
-    for (unsigned k = 0; k < t; k++)
-        ws.emplace_back([&] { size_t i; while ((i = next.fetch_add(1)) < n) fn(i); });
+    try { for (unsigned k = 1; k < t; k++) ws.emplace_back(work); } catch (...) {}  // fewer threads are fine too
+    work();
     for (auto& w : ws) w.join();
+    if (error) std::rethrow_exception(error);
 }
+
+struct UpdateInfo { std::wstring version, url, sha256; };
+bool CheckForUpdate(UpdateInfo& info);
+bool ParseRelease(const std::string& json, const char* current, UpdateInfo& info);
+bool DownloadFile(const std::wstring& url, const std::wstring& path);
+HANDLE OpenVerified(const std::wstring& path, const std::wstring& sha256);  // held open: nobody can change the file meanwhile
 
 bool IsElevated();
 bool ScanVolumeMft(wchar_t letter, VolScan& out, std::atomic<uint64_t>* progress, std::wstring& err, const std::atomic<bool>* cancel = nullptr);
-bool ScanWalk(const std::wstring& root, VolScan& out, std::atomic<uint64_t>* progress, unsigned threads = 0, const std::atomic<bool>* cancel = nullptr);
+bool ScanWalk(const std::wstring& root, VolScan& out, std::atomic<uint64_t>* progress, unsigned threads = 0, const std::atomic<bool>* cancel = nullptr, size_t limit = 0);  // limit: give up beyond so many items
 std::wstring FormatSize(uint64_t v);
 std::wstring FormatCount(uint64_t v);

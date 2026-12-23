@@ -3,7 +3,7 @@
 #include <cstdio>
 #include <future>
 
-extern const wchar_t* g_pcName;
+extern std::atomic<const wchar_t*> g_pcName;
 #ifdef WT_MODEL_BASELINE
 std::unique_ptr<Model> BuildModel(std::vector<std::shared_ptr<VolScan>> scans);
 std::shared_ptr<VolScan> ExtractScan(const Model& m, int vol);
@@ -87,7 +87,7 @@ static Model LargeModel(size_t count) {
     VolInfo volume; volume.root = L"X:\\"; volume.node = volume.offset = 1; model.vols.push_back(volume);
     return model;
 }
-template<class F> static bool CancelInFlight(F&& action, double& elapsedMs) {
+template<class F> static bool CancelOnce(F&& action, double& elapsedMs) {
     std::atomic<bool> cancel{false}, entered{false};
     auto result = std::async(std::launch::async, [&] {
         entered.store(true, std::memory_order_release);
@@ -101,6 +101,11 @@ template<class F> static bool CancelInFlight(F&& action, double& elapsedMs) {
     elapsedMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - begin).count();
     return finished && cancelled;
 }
+// On a busy PC the work may be over before the cancel arrives: then once more.
+template<class F> static bool CancelInFlight(F&& action, double& elapsedMs) {
+    for (int i = 0; i < 8; i++) if (CancelOnce(action, elapsedMs)) return elapsedMs < 5000;
+    return false;
+}
 int main() {
     SetPriorityClass(GetCurrentProcess(), BELOW_NORMAL_PRIORITY_CLASS);
     SetProcessAffinityMask(GetCurrentProcess(), 15);
@@ -112,7 +117,11 @@ int main() {
           "complete build preserves logical/allocated totals and subtree counts");
     Check(normal && normal->exts.size() == 2 && normal->exts[0].name == L"bin" && normal->exts[0].size == 600 && normal->exts[0].alloc == 768 && normal->exts[0].files == 2,
           "extension aggregation and descending allocated rank are unchanged");
-    Check(normal && normal->Path(4) == L"X:\\Fixture\\alpha\\one.PNG", "complete model preserves names and parent paths");
+    uint32_t png = 0; for (uint32_t i = 1; normal && i < normal->n.size(); i++) if (normal->Name(i) == L"one.PNG") png = i;
+    bool tidy = normal != nullptr;  // the children of a folder lie side by side, the biggest first, behind their folder
+    if (normal) for (uint32_t i = 1; i < normal->n.size(); i++) { const Node& q = normal->n[i]; for (uint32_t j = 0; j < q.count; j++) { const uint32_t c = normal->Kids(i)[j]; tidy &= c == normal->Kids(i)[0] + j && c > i && normal->n[c].parent == i && (!j || normal->n[c].alloc <= normal->n[c - 1].alloc); } }
+    Check(tidy, "the index is in reading order");
+    Check(normal && normal->Path(png) == L"X:\\Fixture\\alpha\\one.PNG", "complete model preserves names and parent paths");
     std::atomic<bool> noCancel{false}; auto tokenBuild = Build({scan}, &noCancel);
     Check(normal && tokenBuild && Signature(*normal) == Signature(*tokenBuild), "unused token is exactly equivalent to ordinary model build");
     std::printf("normal_signature=%016llx\n", (unsigned long long)Signature(*normal));
